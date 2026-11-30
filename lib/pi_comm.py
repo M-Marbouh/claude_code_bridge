@@ -14,6 +14,10 @@ from ccb_protocol import done_line_re, find_done_line, is_done_text
 
 SUPPORTED_SESSION_VERSIONS = frozenset({3})
 ABORTED_ERROR = "This operation was aborted"
+INTERRUPT_PARK_REASON = "Pi turn was interrupted; waiting for a same-branch continuation."
+LENGTH_PARK_REASON = (
+    "Pi reply hit the model output limit before CCB_DONE; waiting for a same-branch continuation."
+)
 _REQ_LINE = re.compile(r"^CCB_REQ_ID: ([^\s]+)$", re.MULTILINE)
 
 
@@ -66,6 +70,9 @@ class PiSession:
         start = chain_ids.index(anchor_id)
         rows = chain[start:]
         parked = False
+        # Why the last park happened, because a park can also be the model output limit ending the
+        # turn (stopReason "length" with no tool call) rather than an operator interrupt.
+        park_cause = ""
         for index in range(1, len(rows)):
             row = rows[index]
             message = _message(row)
@@ -77,12 +84,21 @@ class PiSession:
                     if not parked:
                         return PiExchange("incomplete", reason="An unwrapped Pi user message interrupted the request without a prior abort.", rows=tuple(rows))
                     parked = False
+                    park_cause = ""
             if row.get("type") != "message" or message.get("role") != "assistant":
                 continue
             stop_reason = str(message.get("stopReason") or "")
+            if stop_reason == "aborted":
+                # Pi's own abort verdict (Esc, or the abort before the request started). The same
+                # interrupt semantics as the "error" + ABORTED_ERROR shape below, whatever the
+                # errorMessage says: "Operation aborted", "Aborted after 1 retry attempt".
+                parked = True
+                park_cause = "interrupt"
+                continue
             if stop_reason == "error":
                 if message.get("errorMessage") == ABORTED_ERROR:
                     parked = True
+                    park_cause = "interrupt"
                     continue
                 reason = f"Pi turn failed: {message.get('errorMessage') or 'unknown error'}"
                 error_id = str(row.get("id") or "")
@@ -100,6 +116,18 @@ class PiSession:
                 ):
                     return PiExchange("retrying", reason=reason, rows=tuple(rows), error_id=error_id)
                 continue
+            if stop_reason == "length":
+                parts = message.get("content")
+                if isinstance(parts, list) and any(isinstance(part, dict) and part.get("type") == "toolCall" for part in parts):
+                    # Pi fills in placeholder tool results and continues the turn itself.
+                    continue
+                # The turn ended at the model output limit. Pi does not retry or continue by
+                # itself, so this is parked exactly like an interrupt: queued work is released at
+                # once, otherwise the parked window applies, and an operator "continue" on the same
+                # branch resumes the same request.
+                parked = True
+                park_cause = "length"
+                continue
             if stop_reason != "stop":
                 continue
             parts = message.get("content")
@@ -114,7 +142,9 @@ class PiSession:
                 return PiExchange("completed", reply=text, rows=tuple(rows), completion_id=str(row.get("id") or ""))
             return PiExchange("incomplete", reason="Pi turn ended without CCB_DONE.", rows=tuple(rows))
         if parked:
-            return PiExchange("parked", reason="Pi turn was interrupted; waiting for a same-branch continuation.", rows=tuple(rows))
+            if park_cause == "length":
+                return PiExchange("parked", reason=LENGTH_PARK_REASON, rows=tuple(rows))
+            return PiExchange("parked", reason=INTERRUPT_PARK_REASON, rows=tuple(rows))
         return PiExchange("pending", rows=tuple(rows))
 
     def completed_exchange(self, req_id: str) -> "PiExchange":

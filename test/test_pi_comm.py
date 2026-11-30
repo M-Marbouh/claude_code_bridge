@@ -68,6 +68,113 @@ def test_real_abort_then_raw_continue_is_running_not_parked(tmp_path: Path) -> N
     assert load_session(tmp_path, session_id).exchange("s4-orig").state == "pending"
 
 
+def _last_assistant_row(rows: list[dict]) -> dict:
+    return next(
+        row for row in reversed(rows)
+        if row.get("type") == "message" and row["message"].get("role") == "assistant"
+    )
+
+
+def _fixture_rows(path: Path) -> list[dict]:
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+
+
+def _append_rows(path: Path, *rows: dict) -> None:
+    with path.open("a", encoding="utf-8") as handle:
+        for row in rows:
+            handle.write(json.dumps(row) + "\n")
+
+
+def _raw_user_row(row_id: str, parent: str, text: str = "continue") -> dict:
+    return {
+        "type": "message", "id": row_id, "parentId": parent,
+        "message": {"role": "user", "content": [{"type": "text", "text": text}]},
+    }
+
+
+def _length_with_tool_call(path: Path, tool_call_id: str) -> dict:
+    """Turn the real `length` row into the one Pi continues from: a toolCall part in its content."""
+    rows = _fixture_rows(path)
+    assistant = _last_assistant_row(rows)
+    assistant["message"]["content"].append(
+        {"type": "toolCall", "id": tool_call_id, "name": "bash", "arguments": {"command": "true"}}
+    )
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    return assistant
+
+
+def test_real_aborted_stop_reason_parks_the_request(tmp_path: Path) -> None:
+    _path, session_id = _copy_session(tmp_path, "s12_aborted.jsonl")
+    exchange = load_session(tmp_path, session_id).exchange("s12-abort")
+    assert exchange.state == "parked"
+    assert exchange.reason == "Pi turn was interrupted; waiting for a same-branch continuation."
+
+
+def test_aborted_stop_reason_parks_whatever_the_error_message_says(tmp_path: Path) -> None:
+    path, session_id = _copy_session(tmp_path, "s12_aborted.jsonl")
+    rows = _fixture_rows(path)
+    _last_assistant_row(rows)["message"]["errorMessage"] = "Aborted after 1 retry attempt"
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    exchange = load_session(tmp_path, session_id).exchange("s12-abort")
+    assert exchange.state == "parked"
+    assert exchange.reason == "Pi turn was interrupted; waiting for a same-branch continuation."
+
+
+def test_real_aborted_row_then_raw_user_row_then_done_completes(tmp_path: Path) -> None:
+    path, session_id = _copy_session(tmp_path, "s12_aborted.jsonl")
+    abort_id = _last_assistant_row(_fixture_rows(path))["id"]
+    _append_rows(
+        path,
+        _raw_user_row("continue1", abort_id),
+        _done_row("a2", "continue1", "s12-abort"),
+    )
+    session = load_session(tmp_path, session_id)
+    exchange = session.exchange("s12-abort")
+    assert exchange.state == "completed"
+    assert exchange.reply.rstrip().endswith("CCB_DONE: s12-abort")
+    assert session.completed_exchange("s12-abort").state == "completed"
+
+
+def test_real_aborted_row_then_ccb_request_for_another_req_is_superseded(tmp_path: Path) -> None:
+    path, session_id = _copy_session(tmp_path, "s12_aborted.jsonl")
+    abort_id = _last_assistant_row(_fixture_rows(path))["id"]
+    _append_rows(path, _user_row("u-next", abort_id, "s12-next"))
+    assert load_session(tmp_path, session_id).exchange("s12-abort").state == "superseded"
+
+
+def test_real_length_row_parks_naming_the_output_limit(tmp_path: Path) -> None:
+    _path, session_id = _copy_session(tmp_path, "s13_length.jsonl")
+    exchange = load_session(tmp_path, session_id).exchange("s13-length")
+    assert exchange.state == "parked"
+    assert "model output limit" in exchange.reason
+    assert "continuation" in exchange.reason
+    assert exchange.reason != "Pi turn was interrupted; waiting for a same-branch continuation."
+
+
+def test_real_length_row_with_a_tool_call_continues_to_and_recovers_completion(tmp_path: Path) -> None:
+    path, session_id = _copy_session(tmp_path, "s13_length.jsonl")
+    assistant = _length_with_tool_call(path, "call_len_1")
+    _append_rows(
+        path,
+        _tool_result_row("tool-1", assistant["id"], "call_len_1"),
+        _done_row("a2", "tool-1", "s13-length"),
+    )
+    session = load_session(tmp_path, session_id)
+    exchange = session.exchange("s13-length")
+    assert exchange.state == "completed"
+    assert exchange.reply.rstrip().endswith("CCB_DONE: s13-length")
+    recovered = session.completed_exchange("s13-length")
+    assert recovered.state == "completed"
+    assert recovered.completion_id == exchange.completion_id
+
+
+def test_real_length_row_whose_turn_pi_continued_stays_pending(tmp_path: Path) -> None:
+    path, session_id = _copy_session(tmp_path, "s13_length.jsonl")
+    assistant = _length_with_tool_call(path, "call_len_2")
+    _append_rows(path, _tool_result_row("tool-1", assistant["id"], "call_len_2"))
+    assert load_session(tmp_path, session_id).exchange("s13-length").state == "pending"
+
+
 def test_real_steering_fixture_supersedes_original_request(tmp_path: Path) -> None:
     _path, session_id = _copy_session(tmp_path, "s10_steering.jsonl")
     exchange = load_session(tmp_path, session_id).exchange("s10-a")

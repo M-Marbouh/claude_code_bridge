@@ -19,6 +19,7 @@
 
 ### Fixed
 
+- A Pi turn that is interrupted (Esc, or the process stopped) or that stops at the model's output limit no longer leaves its request waiting for the 30-minute idle timeout with every queued request held behind it. CCB now recognises Pi's `aborted` and `length` stop reasons: the request is released at once when other work is queued, otherwise after the 60-second continuation window, and an operator "continue" on the same branch still resumes it. An output-limit stop that left a tool call behind is treated as still running, because Pi continues that turn itself. Neither release nor expiry happens while Pi reports busy, and both re-read the transcript first, so a completion written meanwhile is reported as completed.
 - In a Codex-pair launch whose last provider is not Codex or Claude (for example `codex, codex, pi`), that session could never record a role, even with `ccb-role set`, because its launch entry was not refreshed after its pane started. The launcher now refreshes it before the session starts.
 - A Pi session started in the launcher's own WezTerm pane now sets its pane title marker, as the other providers already did.
 - A background (`async_submit`) ask no longer reports `accepted: true` when the request had already been refused before queueing; it now returns the refusal and a nonzero exit code.

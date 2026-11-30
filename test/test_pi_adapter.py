@@ -265,6 +265,394 @@ def test_parked_abort_releases_queue_when_actionable_work_waits(monkeypatch, tmp
     assert len(backend.sent) == 1
 
 
+def _parked_session_after_send(backend, tmp_path: Path, session_path: Path, session_id: str, park_row: dict):
+    """A send handler that writes the CCB anchor plus the REAL stop row that ends the turn."""
+
+    def send(pane, text):
+        backend.sent.append((pane, text))
+        rows = [
+            {"type": "session", "id": session_id, "cwd": str(tmp_path), "version": 3},
+            {"type": "message", "id": "user1", "parentId": None, "message": {"role": "user", "content": [{"type": "text", "text": text}]}},
+            {**json.loads(json.dumps(park_row)), "parentId": "user1"},
+        ]
+        session_path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+
+    return send
+
+
+def _real_stop_row(fixture: str) -> dict:
+    rows = [json.loads(line) for line in (FIXTURES / fixture).read_text(encoding="utf-8").splitlines()]
+    return next(
+        row for row in reversed(rows)
+        if row.get("type") == "message" and row["message"].get("role") == "assistant"
+    )
+
+
+def test_parked_real_aborted_row_deadline_expires(monkeypatch, tmp_path: Path):
+    session_id = "8a18f4e0-1b8f-4d3b-8588-c741a703bc75"
+    session_dir = tmp_path / "sessions"
+    session_dir.mkdir()
+    session_path = session_dir / f"2026-11-04T00-00-00.000Z_{session_id}.jsonl"
+    binding = _binding(tmp_path, session_dir, session_id)
+    backend = FakeBackend()
+    backend.send_text = _parked_session_after_send(
+        backend, tmp_path, session_path, session_id, _real_stop_row("s12_aborted.jsonl")
+    )
+    _script_states(monkeypatch, [READY])
+    monkeypatch.setattr("askd.adapters.pi._load_destination", lambda _req: (tmp_path / ".pi-session", binding, ""))
+    monkeypatch.setattr("askd.adapters.pi._check_pane", lambda *_args: (backend, ""))
+    monkeypatch.setattr("askd.adapters.pi.time.monotonic", _scripted_clock([0.0, 0.0, 1.0, 62.0]))
+    monkeypatch.setattr("askd.adapters.pi.time.sleep", lambda _seconds: None)
+    adapter = PiAdapter()
+    monkeypatch.setattr(adapter, "_finish", lambda _task, result, **_kwargs: result)
+
+    result = adapter.handle_task(_task(tmp_path, "parked-real-abort"))
+    assert result.exit_code == 2
+    assert "continuation deadline expired" in result.reply
+    assert len(backend.sent) == 1
+
+
+def test_parked_real_aborted_row_releases_queue_when_actionable_work_waits(monkeypatch, tmp_path: Path):
+    session_id = "8a18f4e0-1b8f-4d3b-8588-c741a703bc75"
+    session_dir = tmp_path / "sessions"
+    session_dir.mkdir()
+    session_path = session_dir / f"2026-11-04T00-00-00.000Z_{session_id}.jsonl"
+    binding = _binding(tmp_path, session_dir, session_id)
+    backend = FakeBackend()
+    backend.send_text = _parked_session_after_send(
+        backend, tmp_path, session_path, session_id, _real_stop_row("s12_aborted.jsonl")
+    )
+    _script_states(monkeypatch, [READY])
+    monkeypatch.setattr("askd.adapters.pi._load_destination", lambda _req: (tmp_path / ".pi-session", binding, ""))
+    monkeypatch.setattr("askd.adapters.pi._check_pane", lambda *_args: (backend, ""))
+    ticks = count(0, 1)
+    monkeypatch.setattr("askd.adapters.pi.time.monotonic", lambda: float(next(ticks)))
+    monkeypatch.setattr("askd.adapters.pi.time.sleep", lambda _seconds: None)
+    callback_calls = []
+    adapter = PiAdapter()
+    monkeypatch.setattr(adapter, "_finish", lambda _task, result, **_kwargs: result)
+
+    result = adapter.handle_task(_task(tmp_path, "queued-behind-real-abort", has_actionable_waiting=lambda: callback_calls.append(True) or True))
+    assert callback_calls
+    assert result.exit_code == 2
+    assert "released for queued work" in result.reply
+    assert len(backend.sent) == 1
+
+
+def test_parked_real_length_row_deadline_expires(monkeypatch, tmp_path: Path):
+    session_id = "8a18f4e0-1b8f-4d3b-8588-c741a703bc75"
+    session_dir = tmp_path / "sessions"
+    session_dir.mkdir()
+    session_path = session_dir / f"2026-11-04T00-00-00.000Z_{session_id}.jsonl"
+    binding = _binding(tmp_path, session_dir, session_id)
+    backend = FakeBackend()
+    backend.send_text = _parked_session_after_send(
+        backend, tmp_path, session_path, session_id, _real_stop_row("s13_length.jsonl")
+    )
+    _script_states(monkeypatch, [READY])
+    monkeypatch.setattr("askd.adapters.pi._load_destination", lambda _req: (tmp_path / ".pi-session", binding, ""))
+    monkeypatch.setattr("askd.adapters.pi._check_pane", lambda *_args: (backend, ""))
+    monkeypatch.setattr("askd.adapters.pi.time.monotonic", _scripted_clock([0.0, 0.0, 1.0, 62.0]))
+    monkeypatch.setattr("askd.adapters.pi.time.sleep", lambda _seconds: None)
+    adapter = PiAdapter()
+    monkeypatch.setattr(adapter, "_finish", lambda _task, result, **_kwargs: result)
+
+    result = adapter.handle_task(_task(tmp_path, "parked-real-length"))
+    assert result.exit_code == 2
+    assert "continuation deadline expired" in result.reply
+    assert len(backend.sent) == 1
+
+
+def test_parked_real_length_row_releases_queue_when_actionable_work_waits(monkeypatch, tmp_path: Path):
+    session_id = "8a18f4e0-1b8f-4d3b-8588-c741a703bc75"
+    session_dir = tmp_path / "sessions"
+    session_dir.mkdir()
+    session_path = session_dir / f"2026-11-04T00-00-00.000Z_{session_id}.jsonl"
+    binding = _binding(tmp_path, session_dir, session_id)
+    backend = FakeBackend()
+    backend.send_text = _parked_session_after_send(
+        backend, tmp_path, session_path, session_id, _real_stop_row("s13_length.jsonl")
+    )
+    _script_states(monkeypatch, [READY])
+    monkeypatch.setattr("askd.adapters.pi._load_destination", lambda _req: (tmp_path / ".pi-session", binding, ""))
+    monkeypatch.setattr("askd.adapters.pi._check_pane", lambda *_args: (backend, ""))
+    ticks = count(0, 1)
+    monkeypatch.setattr("askd.adapters.pi.time.monotonic", lambda: float(next(ticks)))
+    monkeypatch.setattr("askd.adapters.pi.time.sleep", lambda _seconds: None)
+    callback_calls = []
+    adapter = PiAdapter()
+    monkeypatch.setattr(adapter, "_finish", lambda _task, result, **_kwargs: result)
+
+    result = adapter.handle_task(_task(tmp_path, "queued-behind-real-length", has_actionable_waiting=lambda: callback_calls.append(True) or True))
+    assert callback_calls
+    assert result.exit_code == 2
+    assert "released for queued work" in result.reply
+    assert len(backend.sent) == 1
+
+
+class _PostSendScript:
+    """Pi's readiness report and transcript, scripted from the first POST-send poll.
+
+    A parked request is decided at exactly two points: the queue release and the PARK_TIMEOUT_S
+    expiry. Both consult Pi's own report first, so a test must say what Pi's pane reports AT THOSE
+    READS and what its transcript holds when the poll begins. `state` is asked per read (so a test
+    states a rule, not a read count); `timeline` schedules callbacks on a poll's clock read -- which
+    happens BEFORE that poll reads the transcript; and an optional `on_confirm` callback runs
+    DURING the confirmation itself, i.e. after Pi's verdict was formed and before the decision
+    point re-reads the transcript.
+
+    Everything before the paste still sees a READY pane and a frozen clock: the pre-send gate and
+    the in-lock re-confirm ask the same questions, and only the parked loop is being exercised.
+    """
+
+    #: How far an unscripted poll may advance the clock; a wait must end, never hang.
+    STEP_S = 1.0
+
+    def __init__(self, monkeypatch, backend, state, timeline=(), on_confirm=None):
+        import askd.adapters.pi as adapter_module
+
+        self.now = 0.0
+        self.reads = 0
+        self.confirms = 0
+        self._state = state
+        self._timeline = list(timeline)
+        self._on_confirm = on_confirm
+
+        def take_read(*_args, **_kwargs) -> PiState:
+            if not backend.sent:
+                return READY
+            self.reads += 1
+            return self._state()
+
+        def take_confirm(*args, **_kwargs) -> PiState:
+            if not backend.sent:
+                return READY
+            self.confirms += 1
+            verdict = self._state()
+            if self._on_confirm is not None:
+                self._on_confirm(verdict)
+            return verdict
+
+        def clock() -> float:
+            if not backend.sent:
+                return 0.0
+            if self._timeline:
+                value, callback = self._timeline.pop(0)
+                self.now = float(value)
+                if callback is not None:
+                    callback()
+            else:
+                self.now += self.STEP_S
+            return self.now
+
+        monkeypatch.setattr(adapter_module, "_read_pi_state", take_read)
+        monkeypatch.setattr(adapter_module, "_confirm_pi_ready", take_confirm)
+        monkeypatch.setattr(adapter_module.time, "monotonic", clock)
+
+
+def _continuation(session_path: Path, req_id: str, park_row_id: str):
+    """What Pi writes when a parked turn is resumed: the operator's raw row, then the labelled stop."""
+
+    def append() -> None:
+        with session_path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps({
+                "type": "message", "id": "continue1", "parentId": park_row_id,
+                "message": {"role": "user", "content": [{"type": "text", "text": "continue"}]},
+            }) + "\n")
+            handle.write(json.dumps({
+                "type": "message", "id": "done1", "parentId": "continue1",
+                "message": {
+                    "role": "assistant", "stopReason": "stop",
+                    "content": [{"type": "text", "text": f"finished after the output limit\nCCB_DONE: {req_id}"}],
+                },
+            }) + "\n")
+
+    return append
+
+
+def test_a_parked_length_turn_pi_is_still_working_completes_instead_of_releasing(monkeypatch, tmp_path: Path):
+    session_id = "8a18f4e0-1b8f-4d3b-8588-c741a703bc75"
+    session_dir = tmp_path / "sessions"
+    session_dir.mkdir()
+    session_path = session_dir / f"2026-11-04T00-00-00.000Z_{session_id}.jsonl"
+    binding = _binding(tmp_path, session_dir, session_id)
+    backend = FakeBackend()
+    backend.send_text = _parked_session_after_send(
+        backend, tmp_path, session_path, session_id, _real_stop_row("s13_length.jsonl")
+    )
+    req_id = "parked-length-continues"
+    # Pi stays BUSY for several polls while queued work waits -- the `length` turn's steering /
+    # follow-up drain can still start another turn, so the queue must NOT be released. The
+    # continuation then lands on the branch and Pi reports READY: the request completes.
+    landed = {"done": False}
+    append = _continuation(session_path, req_id, "length1")
+
+    def continuation() -> None:
+        append()
+        landed["done"] = True
+
+    script = _PostSendScript(
+        monkeypatch, backend,
+        state=lambda: READY if landed["done"] else BUSY,
+        timeline=[(0.5, None), (1.0, None), (29.0, None), (31.0, continuation)],
+    )
+    monkeypatch.setattr("askd.adapters.pi._load_destination", lambda _req: (tmp_path / ".pi-session", binding, ""))
+    monkeypatch.setattr("askd.adapters.pi._check_pane", lambda *_args: (backend, ""))
+    monkeypatch.setattr("askd.adapters.pi.time.sleep", lambda _seconds: None)
+    callback_calls = []
+    adapter = PiAdapter()
+    monkeypatch.setattr(adapter, "_finish", lambda _task, result, **_kwargs: result)
+
+    result = adapter.handle_task(_task(
+        tmp_path, req_id, has_actionable_waiting=lambda: callback_calls.append(True) or True,
+    ))
+    assert callback_calls
+    assert result.exit_code == 0
+    assert result.status == "completed"
+    # The reply is the continuation's own text, so the park was resumed, never released.
+    assert result.reply == "finished after the output limit"
+    assert script.reads > 1
+    assert len(backend.sent) == 1
+
+
+def test_a_parked_abort_expires_only_after_a_full_window_from_the_last_busy_poll(monkeypatch, tmp_path: Path):
+    session_id = "8a18f4e0-1b8f-4d3b-8588-c741a703bc75"
+    session_dir = tmp_path / "sessions"
+    session_dir.mkdir()
+    session_path = session_dir / f"2026-11-04T00-00-00.000Z_{session_id}.jsonl"
+    binding = _binding(tmp_path, session_dir, session_id)
+    backend = FakeBackend()
+    backend.send_text = _parked_session_after_send(
+        backend, tmp_path, session_path, session_id, _real_stop_row("s12_aborted.jsonl")
+    )
+    # Pi stays busy from the park until 150 s, across more than two PARK_TIMEOUT_S windows. Every
+    # window that elapses while Pi is busy restarts instead of expiring; the request expires only at
+    # the first poll that is a full window after the last busy restart AND sees Pi idle (210 s).
+    # Unpatched code expires at the first elapsed window (<= 121 s) while Pi is still busy.
+    busy = {"value": True}
+
+    def idle() -> None:
+        busy["value"] = False
+
+    script = _PostSendScript(
+        monkeypatch, backend,
+        state=lambda: BUSY if busy["value"] else READY,
+        timeline=[(1.0, None), (31.0, None), (61.0, None), (91.0, None), (121.0, None), (150.0, idle), (210.0, None)],
+    )
+    monkeypatch.setattr("askd.adapters.pi._load_destination", lambda _req: (tmp_path / ".pi-session", binding, ""))
+    monkeypatch.setattr("askd.adapters.pi._check_pane", lambda *_args: (backend, ""))
+    monkeypatch.setattr("askd.adapters.pi.time.sleep", lambda _seconds: None)
+    adapter = PiAdapter()
+    monkeypatch.setattr(adapter, "_finish", lambda _task, result, **_kwargs: result)
+
+    result = adapter.handle_task(_task(tmp_path, "parked-real-abort-busy"))
+    assert result.exit_code == 2
+    assert "continuation deadline expired" in result.reply
+    # The expiry is the 210 s poll, never one inside the busy stretch.
+    assert script.now == 210.0
+    assert len(backend.sent) == 1
+
+
+def _parked_task_and_adapter(monkeypatch, tmp_path: Path, fixture: str, req_id: str):
+    """A real parked row on the session branch, with every destination check stubbed."""
+
+    session_id = "8a18f4e0-1b8f-4d3b-8588-c741a703bc75"
+    session_dir = tmp_path / "sessions"
+    session_dir.mkdir()
+    session_path = session_dir / f"2026-11-04T00-00-00.000Z_{session_id}.jsonl"
+    binding = _binding(tmp_path, session_dir, session_id)
+    backend = FakeBackend()
+    backend.send_text = _parked_session_after_send(
+        backend, tmp_path, session_path, session_id, _real_stop_row(fixture)
+    )
+    monkeypatch.setattr("askd.adapters.pi._load_destination", lambda _req: (tmp_path / ".pi-session", binding, ""))
+    monkeypatch.setattr("askd.adapters.pi._check_pane", lambda *_args: (backend, ""))
+    monkeypatch.setattr("askd.adapters.pi.time.sleep", lambda _seconds: None)
+    adapter = PiAdapter()
+    monkeypatch.setattr(adapter, "_finish", lambda _task, result, **_kwargs: result)
+    return session_path, backend, adapter
+
+
+def test_a_parked_length_turn_lands_a_completion_during_the_release_confirmation(monkeypatch, tmp_path: Path):
+    req_id = "parked-length-lands-at-release"
+    session_path, backend, adapter = _parked_task_and_adapter(monkeypatch, tmp_path, "s13_length.jsonl", req_id)
+    append = _continuation(session_path, req_id, "length1")
+    # The confirmation is where Pi's verdict and the transcript are read at two different moments:
+    # the continuation lands DURING it, so the release decision must re-read the transcript, find
+    # the request completed, and leave it to the next poll instead of releasing queued work.
+    script = _PostSendScript(
+        monkeypatch, backend, state=lambda: READY,
+        timeline=[(0.5, None), (1.0, None)],
+        on_confirm=lambda verdict: append() if verdict.status == "ready" and script.confirms == 1 else None,
+    )
+    callback_calls = []
+    result = adapter.handle_task(_task(
+        tmp_path, req_id, has_actionable_waiting=lambda: callback_calls.append(True) or True,
+    ))
+    assert callback_calls
+    assert result.exit_code == 0
+    assert result.status == "completed"
+    assert result.reply == "finished after the output limit"
+    assert script.confirms == 1
+    assert len(backend.sent) == 1
+
+
+def test_a_parked_length_turn_lands_a_completion_during_the_expiry_confirmation(monkeypatch, tmp_path: Path):
+    req_id = "parked-length-lands-at-expiry"
+    session_path, backend, adapter = _parked_task_and_adapter(monkeypatch, tmp_path, "s13_length.jsonl", req_id)
+    append = _continuation(session_path, req_id, "length1")
+    # No queued work, so the only decision left is the 60 s window: the continuation lands while the
+    # expiry confirmation is reading Pi, and the window must then leave the completion to the poll
+    # that follows instead of reporting an expired continuation.
+    script = _PostSendScript(
+        monkeypatch, backend, state=lambda: READY,
+        timeline=[(0.5, None), (61.0, None)],
+        on_confirm=lambda verdict: append() if verdict.status == "ready" and script.confirms == 1 else None,
+    )
+    result = adapter.handle_task(_task(tmp_path, req_id))
+    assert script.confirms == 1
+    assert result.exit_code == 0
+    assert result.status == "completed"
+    assert result.reply == "finished after the output limit"
+    assert len(backend.sent) == 1
+
+
+def test_a_parked_abort_with_an_unsent_operator_draft_still_expires(monkeypatch, tmp_path: Path):
+    req_id = "parked-abort-draft"
+    _session_path, backend, adapter = _parked_task_and_adapter(monkeypatch, tmp_path, "s12_aborted.jsonl", req_id)
+    # An operator draft in Pi's editor is NOT Pi working on the request: the park window must still
+    # end the request after one PARK_TIMEOUT_S instead of holding the queue to the idle timeout.
+    script = _PostSendScript(
+        monkeypatch, backend, state=lambda: DRAFT,
+        timeline=[(0.5, None), (1.0, None), (30.0, None), (61.0, None)],
+    )
+    result = adapter.handle_task(_task(tmp_path, req_id))
+    assert result.exit_code == 2
+    assert "continuation deadline expired" in result.reply
+    # The exit is the first poll at or after park + PARK_TIMEOUT_S, not a later idle window.
+    assert script.now == 61.0
+    assert len(backend.sent) == 1
+
+
+def test_a_parked_abort_with_an_unsent_operator_draft_releases_queued_work(monkeypatch, tmp_path: Path):
+    req_id = "parked-abort-draft-queued"
+    _session_path, backend, adapter = _parked_task_and_adapter(monkeypatch, tmp_path, "s12_aborted.jsonl", req_id)
+    # Same draft, but queued work waits: an idle Pi with a draft releases at once, as it always has.
+    script = _PostSendScript(
+        monkeypatch, backend, state=lambda: DRAFT,
+        timeline=[(0.5, None), (1.0, None)],
+    )
+    callback_calls = []
+    result = adapter.handle_task(_task(
+        tmp_path, req_id, has_actionable_waiting=lambda: callback_calls.append(True) or True,
+    ))
+    assert callback_calls
+    assert result.exit_code == 2
+    assert "released for queued work" in result.reply
+    assert script.now == 1.0
+    assert len(backend.sent) == 1
+
+
 def test_raw_continuation_clears_parked_deadline(monkeypatch, tmp_path: Path):
     session_id = "8a18f4e0-1b8f-4d3b-8588-c741a703bc75"
     session_dir = tmp_path / "sessions"

@@ -198,6 +198,35 @@ def _read_bound_exchange(
     return session.exchange(req_id)
 
 
+def _parked_survives_pi_release(
+    session_dir: Path,
+    work_dir: Path,
+    req_id: str,
+    *,
+    bound_session_id: str,
+    start_dir: str | Path | None,
+    cache: dict,
+) -> bool:
+    """True only when a FRESH read of this request is still a parked exchange.
+
+    The parked decision points consult this after Pi reports something other than busy: Pi's
+    readiness verdict and its transcript are read at two different moments, and a continuation (or
+    a completion) written in between means this request is no longer parked -- the next poll must
+    handle it, never a parked result built from a stale read. Any other state, no exchange at all,
+    or a session error is likewise no reason to end the request here: the poll reports it.
+    """
+    try:
+        _found, fresh, _lookup_error, _candidates = _find_request_session(
+            session_dir, work_dir, req_id,
+            bound_session_id=bound_session_id,
+            start_dir=start_dir,
+            cache=cache,
+        )
+    except PiSessionError:
+        return False
+    return fresh is not None and fresh.state == "parked"
+
+
 def _find_request_session(
     session_dir: Path,
     work_dir: Path,
@@ -637,16 +666,38 @@ class PiAdapter(BaseProviderAdapter):
                     break
                 if exchange.state == "parked" and parked_at is None:
                     parked_at = now
+                # A parked exchange only ENDS on Pi's own verdict. After a `length` stop the agent
+                # loop still drains steering / aside / follow-up messages and can start another
+                # turn, so a BUSY pane means Pi is still working on this same request: neither the
+                # queue release nor the window expiry may fire then, and the park window restarts
+                # so PARK_TIMEOUT_S is counted from the last poll that saw Pi busy. Any other
+                # reading (ready, draft, prompt, stale, absent, mismatch) is not Pi working, so the
+                # transcript is re-read and a request that is no longer parked is left to the next
+                # poll. The confirmation happens at these two decision points only, never on every
+                # parked poll.
                 if exchange.state == "parked" and task.has_actionable_waiting and task.has_actionable_waiting():
-                    result = ProviderResult(
-                        exit_code=2,
-                        reply="[Incomplete: Pi turn was interrupted; released for queued work.]",
-                        req_id=task.req_id, session_key=session_key, done_seen=False,
-                        anchor_seen=anchor_seen, anchor_ms=anchor_ms, log_path=transcript_path,
-                        status=COMPLETION_STATUS_INCOMPLETE,
-                        extra={"destination_transcript_path": transcript_path, "destination_conversation_id": pi_session_id},
+                    active_deadline = (
+                        progress_cap_deadline if (progress_mode and anchor_seen) else deadline
                     )
-                    break
+                    if _confirm_pi_ready(session, active_deadline).status == "busy":
+                        parked_at = now
+                    elif _parked_survives_pi_release(
+                        session_dir, work_dir, task.req_id,
+                        bound_session_id=bound_session_id,
+                        start_dir=session.get("start_dir"),
+                        cache=session_cache,
+                    ):
+                        result = ProviderResult(
+                            exit_code=2,
+                            reply="[Incomplete: Pi turn was interrupted; released for queued work.]",
+                            req_id=task.req_id, session_key=session_key, done_seen=False,
+                            anchor_seen=anchor_seen, anchor_ms=anchor_ms, log_path=transcript_path,
+                            status=COMPLETION_STATUS_INCOMPLETE,
+                            extra={"destination_transcript_path": transcript_path, "destination_conversation_id": pi_session_id},
+                        )
+                        break
+                    else:
+                        continue
                 if exchange.state != "parked":
                     parked_at = None
                 if exchange.state == "errored":
@@ -690,14 +741,31 @@ class PiAdapter(BaseProviderAdapter):
                 else:
                     retry_idle_at = None
                 if parked_at is not None and now - parked_at >= PARK_TIMEOUT_S:
-                    result = ProviderResult(
-                        exit_code=2, reply="Pi interrupted request continuation deadline expired.",
-                        req_id=task.req_id, session_key=session_key, done_seen=False,
-                        anchor_seen=anchor_seen, anchor_ms=anchor_ms, log_path=transcript_path,
-                        status=COMPLETION_STATUS_INCOMPLETE,
-                        extra={"destination_transcript_path": transcript_path, "destination_conversation_id": pi_session_id},
+                    active_deadline = (
+                        progress_cap_deadline if (progress_mode and anchor_seen) else deadline
                     )
-                    break
+                    if _confirm_pi_ready(session, active_deadline).status == "busy":
+                        # Pi is still working on this request (the `length` turn's steering /
+                        # follow-up drain, or a continuation it started): the park stands and its
+                        # window restarts, so the next poll re-reads the transcript.
+                        parked_at = now
+                    elif not _parked_survives_pi_release(
+                        session_dir, work_dir, task.req_id,
+                        bound_session_id=bound_session_id,
+                        start_dir=session.get("start_dir"),
+                        cache=session_cache,
+                    ):
+                        # The request moved on while Pi was read: let the next poll report it.
+                        continue
+                    else:
+                        result = ProviderResult(
+                            exit_code=2, reply="Pi interrupted request continuation deadline expired.",
+                            req_id=task.req_id, session_key=session_key, done_seen=False,
+                            anchor_seen=anchor_seen, anchor_ms=anchor_ms, log_path=transcript_path,
+                            status=COMPLETION_STATUS_INCOMPLETE,
+                            extra={"destination_transcript_path": transcript_path, "destination_conversation_id": pi_session_id},
+                        )
+                        break
             if not anchor_seen and now >= anchor_deadline:
                 deadline_state = pane_state.status
                 if deadline_state == "ready":

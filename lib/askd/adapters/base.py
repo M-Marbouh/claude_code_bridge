@@ -447,6 +447,18 @@ class BaseProviderAdapter(ABC):
         pass
 
 
+def routed_refusal_reason(outcome) -> str:
+    """`error`, plus `detail` when the route verdict carries one -- why a destination is gone.
+
+    `pane_registry.validate_route` returns `live_sessions.Resolution`, which defines `detail` (the
+    specific mismatch: a replaced pane, a changed marker, a dead launcher). Naming it makes a refusal
+    diagnosable instead of only classifying it; a verdict without a detail keeps the old text.
+    """
+    error = str(getattr(outcome, "error", "") or "")
+    detail = str(getattr(outcome, "detail", "") or "")
+    return f"{error}: {detail}" if detail else error
+
+
 def saved_destination_refusal(
     *,
     route,
@@ -495,7 +507,10 @@ def saved_destination_refusal(
             caller_token=getattr(route, "caller_token", ""),
         )
         if not outcome.ok:
-            return f"Routed destination is no longer available ({outcome.error})."
+            return (
+                "Routed destination is no longer available "
+                f"({routed_refusal_reason(outcome)})."
+            )
         if route.pane_id and pane_id and route.pane_id != pane_id:
             return "Routed destination pane changed while this task waited."
         if route.terminal and terminal and route.terminal != terminal:

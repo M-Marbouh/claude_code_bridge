@@ -617,3 +617,129 @@ def test_kill_ownership_without_live_id_still_requires_a_unique_matching_entry(t
     data = {"session_id": "ai-1-1"}
 
     assert ccb._registry_matches_kill_target("codex", data, shared, tmp_path, project_id, "%1", "M") is False
+
+
+def test_cmd_kill_refuses_when_the_marker_is_claimed_by_more_than_one_pane(monkeypatch, tmp_path: Path) -> None:
+    """An ambiguous marker is refused outright; an unowned marker may still fall back.
+
+    A plain lookup answers None both for "nobody owns this marker" and for "several panes do".
+    Killing on that None is safe only for the first: with two claimants, preferring the recorded
+    pane is how a LIVE pane dies on a stale pane's evidence. `resolve_title_marker` names which.
+    """
+    ccb = _load_ccb_module()
+    session_dir = tmp_path / ".ccb"
+    session_dir.mkdir(parents=True)
+    project_id = ccb.compute_ccb_project_id(tmp_path)
+    marker = f"CCB-Codex-{project_id[:8]}"
+    session_file = session_dir / ".codex-session"
+    session_file.write_text(json.dumps({
+        "active": True,
+        "terminal": "tmux",
+        "pane_id": "%1",
+        "pane_title_marker": marker,
+        "work_dir": str(tmp_path),
+        "ccb_project_id": project_id,
+    }), encoding="utf-8")
+    killed: list[str] = []
+
+    class _FakeTmuxBackend:
+        def resolve_title_marker(self, _marker: str) -> tuple[str, str]:
+            # Several panes claim the marker: a lookup alone could not say which is the live one.
+            return "ambiguous", ""
+
+        def is_alive(self, _pane_id: str) -> bool:
+            return True
+
+        def pane_exists(self, _pane_id: str) -> bool:
+            return True
+
+        def pane_matches_cwd_strict(self, _pane_id: str, _work_dir: str) -> bool:
+            return True
+
+        def kill_pane(self, pane_id: str) -> None:
+            killed.append(pane_id)
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(ccb, "TmuxBackend", _FakeTmuxBackend)
+    monkeypatch.setattr(ccb.shutil, "which", lambda _name: "/usr/bin/tmux")
+
+    target, reason = ccb._verified_kill_target("codex", session_file, {
+        "active": True,
+        "terminal": "tmux",
+        "pane_id": "%1",
+        "pane_title_marker": marker,
+        "work_dir": str(tmp_path),
+        "ccb_project_id": project_id,
+    })
+
+    assert target is None
+    assert reason == f"marker {marker} is claimed by more than one pane; refusing to guess"
+    assert killed == []
+
+    # The same verdict through the real kill path: the record stays active and nothing is killed.
+    assert ccb.cmd_kill(SimpleNamespace(force=False, daemon=False, providers=["codex"])) == 0
+    assert killed == []
+    assert json.loads(session_file.read_text(encoding="utf-8"))["active"] is True
+
+
+def test_cmd_kill_keeps_the_recorded_pane_when_the_missing_marker_is_unambiguous(monkeypatch, tmp_path: Path) -> None:
+    """An ambiguous marker is refused outright; an unowned marker may still fall back.
+
+    A plain lookup answers None both for "nobody owns this marker" and for "several panes do".
+    Killing on that None is safe only for the first: with two claimants, preferring the recorded
+    pane is how a LIVE pane dies on a stale pane's evidence. `resolve_title_marker` names which.
+    """
+    ccb = _load_ccb_module()
+    session_dir = tmp_path / ".ccb"
+    session_dir.mkdir(parents=True)
+    project_id = ccb.compute_ccb_project_id(tmp_path)
+    marker = f"CCB-Codex-{project_id[:8]}"
+    session_file = session_dir / ".codex-session"
+    session_file.write_text(json.dumps({
+        "active": True,
+        "terminal": "tmux",
+        "pane_id": "%1",
+        "pane_title_marker": marker,
+        "work_dir": str(tmp_path),
+        "ccb_project_id": project_id,
+    }), encoding="utf-8")
+    killed: list[str] = []
+
+    class _FakeTmuxBackend:
+        def resolve_title_marker(self, _marker: str) -> tuple[str, str]:
+            # Nobody claims the marker any more: "absent", not "ambiguous".
+            return "absent", ""
+
+        def is_alive(self, _pane_id: str) -> bool:
+            return True
+
+        def pane_exists(self, _pane_id: str) -> bool:
+            return True
+
+        def pane_matches_cwd_strict(self, _pane_id: str, _work_dir: str) -> bool:
+            return True
+
+        def kill_pane(self, pane_id: str) -> None:
+            killed.append(pane_id)
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(ccb, "TmuxBackend", _FakeTmuxBackend)
+    monkeypatch.setattr(ccb.shutil, "which", lambda _name: "/usr/bin/tmux")
+
+    target, reason = ccb._verified_kill_target("codex", session_file, {
+        "active": True,
+        "terminal": "tmux",
+        "pane_id": "%1",
+        "pane_title_marker": marker,
+        "work_dir": str(tmp_path),
+        "ccb_project_id": project_id,
+    })
+
+    # Not ambiguous (the marker is simply unowned): today's recorded-pane fallback still applies.
+    assert target is not None
+    assert type(target[0]).__name__ == "_FakeTmuxBackend"
+    assert target[1] == "%1"
+    assert reason == ""
+
+    assert ccb.cmd_kill(SimpleNamespace(force=False, daemon=False, providers=["codex"])) == 0
+    assert killed == ["%1"]

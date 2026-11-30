@@ -112,6 +112,30 @@ class CodexProjectSession:
         launch_id = str(self.data.get("session_id") or "").strip()
         marker = self.pane_title_marker
         resolver = getattr(backend, "find_pane_by_title_marker", None)
+        # ONE listing per attempt answers everything below. Two panes claiming one marker means the
+        # recorded pane is not provably this project's any more (a stale pane from a finished launch
+        # keeps the marker), so refuse before any rebind or respawn: nothing is typed into a guess.
+        status_of = getattr(backend, "resolve_title_marker", None)
+        marker_status = ""
+        marker_owner: Optional[str] = None
+        if marker and callable(status_of):
+            try:
+                marker_status, owned = status_of(marker)
+                marker_status = str(marker_status or "").strip()
+                marker_owner = str(owned or "").strip() or None
+            except Exception:
+                marker_status, marker_owner = "unreadable", None
+            if marker_status == "ambiguous":
+                return False, f"Pane marker {marker} is claimed by more than one pane"
+
+        def _resolve_marker_owner() -> Optional[str]:
+            """The owner from the listing taken above; the old lookup only when there is no listing."""
+            if callable(status_of):
+                return marker_owner if marker_status == "owner" else None
+            try:
+                return resolver(marker, self.work_dir)
+            except Exception:
+                return None
 
         if pane_id and backend.is_alive(pane_id):
             # WezTerm multi-window: verify the alive pane belongs to this project.
@@ -119,9 +143,9 @@ class CodexProjectSession:
             # passes is_alive() and routes the ask to the wrong workspace.
             cwd_check = getattr(backend, "pane_belongs_to_cwd", None)
             if not cwd_check or cwd_check(pane_id, self.work_dir):
-                if marker and callable(resolver):
+                if marker and (callable(status_of) or callable(resolver)):
                     try:
-                        resolved = resolver(marker, self.work_dir)
+                        resolved = _resolve_marker_owner()
                         if resolved and str(resolved) != str(pane_id) and backend.is_alive(str(resolved)):
                             _invalidate_role_claims(launch_id, previous_pane)
                             self.data["pane_id"] = str(resolved)
@@ -135,16 +159,16 @@ class CodexProjectSession:
                 return True, pane_id
             # else: pane alive but belongs to wrong project — fall through to marker resolution
 
-        resolved: Optional[str] = None
-        if marker and callable(resolver):
-            resolved = resolver(marker, self.work_dir)
-            if resolved and backend.is_alive(str(resolved)):
-                _invalidate_role_claims(launch_id, previous_pane)
-                self.data["pane_id"] = str(resolved)
-                self.data["updated_at"] = _now_str()
-                self._write_back()
-                self._attach_pane_log(backend, str(resolved))
-                return True, str(resolved)
+        resolved: Optional[str] = (
+            _resolve_marker_owner() if marker and (callable(status_of) or callable(resolver)) else None
+        )
+        if resolved and backend.is_alive(str(resolved)):
+            _invalidate_role_claims(launch_id, previous_pane)
+            self.data["pane_id"] = str(resolved)
+            self.data["updated_at"] = _now_str()
+            self._write_back()
+            self._attach_pane_log(backend, str(resolved))
+            return True, str(resolved)
 
         # tmux self-heal: if pane exists but is dead (remain-on-exit), respawn in-place.
         if self.terminal == "tmux":

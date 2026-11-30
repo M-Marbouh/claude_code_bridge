@@ -74,6 +74,18 @@ def _result_is_refusal(result: ProviderResult) -> bool:
     }
 
 
+def _destination_refusal_reason(outcome) -> str:
+    """`error`, plus `detail` when the resolution carries one -- the reason a pane failed identity.
+
+    Both resolution types this is used with (`peer_routing.DestinationResolution` and
+    `pane_registry`/`live_sessions.Resolution`) define `detail`, so the refusal text can say WHY a
+    destination is no longer available instead of only that it is.
+    """
+    error = str(getattr(outcome, "error", "") or "")
+    detail = str(getattr(outcome, "detail", "") or "")
+    return f"{error}: {detail}" if detail else error
+
+
 def _now_ms() -> int:
     return int(time.time() * 1000)
 
@@ -145,7 +157,10 @@ class _SessionWorker(BaseSessionWorker[QueuedTask, ProviderResult]):
                     )
                 return ProviderResult(
                     exit_code=1,
-                    reply=f"Peer destination is no longer available ({outcome.error}).",
+                    reply=(
+                        "Peer destination is no longer available "
+                        f"({_destination_refusal_reason(outcome)})."
+                    ),
                     req_id=task.req_id,
                     session_key=self.session_key,
                     done_seen=False,
@@ -375,7 +390,10 @@ class _UnifiedWorkerPool:
                 task.refused_before_queue = True
                 task.result = ProviderResult(
                     exit_code=1,
-                    reply=f"Routed destination is no longer available ({outcome.error}).",
+                    reply=(
+                        "Routed destination is no longer available "
+                        f"({_destination_refusal_reason(outcome)})."
+                    ),
                     req_id=req_id,
                     session_key=route_session_key(provider, request.route),
                     done_seen=False,
@@ -402,7 +420,10 @@ class _UnifiedWorkerPool:
                     task.refused_before_queue = True
                     task.result = ProviderResult(
                         exit_code=1,
-                        reply=f"Peer destination is no longer available ({outcome.error}).",
+                        reply=(
+                            "Peer destination is no longer available "
+                            f"({_destination_refusal_reason(outcome)})."
+                        ),
                         req_id=req_id,
                         session_key=f"{provider}:peer:{request.peer_destination.pane_id}",
                         done_seen=False,

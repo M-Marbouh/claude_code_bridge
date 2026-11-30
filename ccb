@@ -4983,13 +4983,30 @@ def _verified_kill_target(provider: str, session_file: Path, data: dict):
     else:
         return None, f"unsupported terminal {terminal or 'unknown'}"
 
-    resolver = getattr(backend, "find_pane_by_title_marker", None)
-    if not callable(resolver):
-        return None, "terminal cannot verify pane ownership"
-    try:
-        resolved_pane = str(resolver(marker, str(project_root)) or "").strip()
-    except Exception:
-        resolved_pane = ""
+    # A backend that can name WHICH kind of "no" it gave is asked once, and the four outcomes are
+    # kept apart on purpose: a marker nobody claims may still fall back to the recorded pane, while
+    # a marker several panes claim must refuse outright -- preferring the recorded pane there is how
+    # a LIVE pane is killed on a stale pane's evidence. A backend that cannot answer (WezTerm) keeps
+    # exactly the lookup it always had, and an unreadable listing keeps today's fallback too.
+    status_of = getattr(backend, "resolve_title_marker", None)
+    if callable(status_of):
+        try:
+            status, owned_pane = status_of(marker)
+        except Exception:
+            status, owned_pane = "unreadable", ""
+        status = str(status or "").strip()
+        owned_pane = str(owned_pane or "").strip()
+        if status == "ambiguous":
+            return None, f"marker {marker} is claimed by more than one pane; refusing to guess"
+        resolved_pane = owned_pane if status == "owner" else ""
+    else:
+        resolver = getattr(backend, "find_pane_by_title_marker", None)
+        if not callable(resolver):
+            return None, "terminal cannot verify pane ownership"
+        try:
+            resolved_pane = str(resolver(marker, str(project_root)) or "").strip()
+        except Exception:
+            resolved_pane = ""
     if not resolved_pane:
         if _pane_matches_session_record(backend, pane_id, project_root):
             return (backend, pane_id), ""

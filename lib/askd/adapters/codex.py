@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from askd.adapters.base import (
+    routed_refusal_reason,
     saved_destination_refusal,
     BaseProviderAdapter,
     PaneDeathTracker,
@@ -440,7 +441,10 @@ class CodexAdapter(BaseProviderAdapter):
             if not outcome.ok:
                 return ProviderResult(
                     exit_code=1,
-                    reply=f"Routed destination is no longer available ({outcome.error}).",
+                    reply=(
+                        "Routed destination is no longer available "
+                        f"({routed_refusal_reason(outcome)})."
+                    ),
                     req_id=task.req_id,
                     session_key=session_key,
                     done_seen=False,

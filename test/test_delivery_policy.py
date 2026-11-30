@@ -1832,3 +1832,85 @@ def test_two_enforcing_owners_require_the_gate_and_refuse_an_old_daemon(tmp_path
     )
     assert allowed is False
     assert "cannot confirm the CCB daemon supports role policy" in refusal
+
+
+# --- stale pane marker: the refusal names the reason -------------------
+
+
+def _peer_submit(tmp_path, monkeypatch, resolution, *, req_id: str):
+    """Submit a peer delivery through the REAL pool, so its own checkpoint decides.
+
+    The peer recheck this exercises is the daemon's enqueue checkpoint; a `_RecordingPool` double
+    would never run it, so the pool below is the production `_UnifiedWorkerPool`.
+    """
+    import peer_routing
+    from askd.adapters.base import ProviderRequest
+    from askd.daemon import _UnifiedWorkerPool
+    from askd.registry import ProviderRegistry
+
+    record = _install_launch(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        peer_routing, "revalidate_peer_destination", lambda _destination: resolution
+    )
+
+    class _StubAdapter:
+        """Registered only so the pool resolves a provider; the refusal precedes any adapter use."""
+
+        key = "claude"
+
+        def load_session(self, _work_dir):
+            return None
+
+    registry = ProviderRegistry()
+    registry.register(_StubAdapter())
+    pool = _UnifiedWorkerPool(registry)
+    return pool.submit("claude", ProviderRequest(
+        client_id="peer", work_dir=record["work_dir"], timeout_s=1.0, quiet=True,
+        message="hello", caller="pi", req_id=req_id, delivery_only=True,
+        peer_destination=PeerDestination(
+            pane_id=record["providers"]["claude"]["pane_id"],
+            terminal=record["terminal"],
+            work_dir=record["work_dir"],
+            ccb_project_id=record["ccb_project_id"],
+            pane_title_marker="owner-A",
+        ),
+    ))
+
+
+def test_peer_refusal_text_carries_the_destination_detail(tmp_path, monkeypatch):
+    """A refusal that knows WHY says why, so a stale-marker identity failure is diagnosable.
+
+    `DestinationResolution` carries `error` plus a human `detail` (here the marker mismatch a stale
+    tmux pane causes); the refusal must surface both instead of only "unavailable".
+    """
+    import peer_routing
+
+    task = _peer_submit(
+        tmp_path, monkeypatch,
+        peer_routing.DestinationResolution(
+            error="unavailable",
+            detail="destination pane no longer matches its recorded marker",
+        ),
+        req_id="20261105-120005-000-1",
+    )
+
+    assert task is not None
+    assert task.refused_before_queue is True
+    assert task.result.exit_code == 1
+    assert task.result.reply == (
+        "Peer destination is no longer available "
+        "(unavailable: destination pane no longer matches its recorded marker)."
+    )
+
+
+def test_peer_refusal_text_is_unchanged_when_there_is_no_detail(tmp_path, monkeypatch):
+    import peer_routing
+
+    task = _peer_submit(
+        tmp_path, monkeypatch,
+        peer_routing.DestinationResolution(error="unavailable"),
+        req_id="20261105-120006-000-1",
+    )
+
+    assert task is not None
+    assert task.result.reply == "Peer destination is no longer available (unavailable)."

@@ -6,6 +6,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 from abc import ABC, abstractmethod
@@ -43,6 +44,22 @@ def _sanitize_filename(value: str) -> str:
 
 
 _LAST_PANE_LOG_CLEAN: float = 0.0
+
+# The project-scoped launcher marker (`CCB-<Provider>-<project_id[:8]>`, optionally `-<slot>` for a
+# paired Codex pane). Only THIS shape is claimed when a pane is marked: `CCB-Cmd` is a title shared
+# by independent projects server-wide, and layout titles such as a hashless `CCB-<provider>` name no
+# single project, so neither may strip another pane's marker.
+_CCB_MARKER_CLAIM_RE = re.compile(r"^CCB-[A-Za-z]+-[0-9a-f]{8}(-[0-9a-f]{32})?$")
+
+# One listing answers both the lookup and the marker claim, so they can never disagree about what
+# tmux reports.
+_TMUX_PANES_FORMAT = "#{pane_id}\t#{pane_title}\t#{@ccb_marker}"
+
+
+def _debug_pane(message: str) -> None:
+    """Report a swallowed pane-level failure, but only when the operator asked for debug detail."""
+    if os.environ.get("CCB_DEBUG") in ("1", "true", "yes"):
+        print(f"[ccb] {message}", file=sys.stderr)
 
 
 def _pane_log_root() -> Path:
@@ -596,6 +613,66 @@ class TmuxBackend(TerminalBackend):
             return
         self._tmux_run(["select-pane", "-t", pane_id, "-T", title or ""], check=False)
         self.set_pane_user_option(pane_id, "@ccb_marker", title or "")
+        if _CCB_MARKER_CLAIM_RE.fullmatch(title or ""):
+            self._claim_pane_marker(pane_id, title)
+
+    def _claim_pane_marker(self, pane_id: str, title: str) -> None:
+        """Make `title` this pane's EXCLUSIVE marker on the server, best effort.
+
+        A tmux pane that once hosted a CCB launch keeps `@ccb_marker` (and possibly its `CCB-...`
+        title) after that launch ends -- the anchor pane is the user's own shell, which launcher
+        cleanup never kills. Left behind, that pane carries the same marker as the live one and
+        every identity check of the form `find_pane_by_title_marker(marker) == pane_id` fails for
+        the LIVE pane (2026-11-30: peer deliveries refused against a detached stale shell).
+
+        So after a pane is marked, one listing is read and every OTHER pane claiming the same exact
+        marker is stripped. Exact equality only: a paired `CCB-Codex-<hash>-<slot>` name starts with
+        the unpaired marker, and the two slots a project legitimately runs together must never be
+        cleared by each other. Never raises, and never clears the pane being marked: a failed
+        listing, or a write tmux did not persist (`@ccb_marker` still not `title`), clears nothing.
+        """
+        try:
+            cp = self._tmux_run(["list-panes", "-a", "-F", _TMUX_PANES_FORMAT], capture=True)
+            if cp.returncode != 0:
+                return
+            rows = self._pane_rows(cp.stdout or "")
+            target = (pane_id or "").strip()
+            if not any(pid == target and stable == title for pid, _title, stable in rows):
+                # The marker write was not verified as this pane's: claim nothing.
+                return
+            for pid, pane_title, stable in rows:
+                if pid == target or not self._looks_like_pane_id(pid):
+                    continue
+                if stable == title:
+                    self._tmux_run(
+                        ["set-option", "-p", "-u", "-t", pid, "@ccb_marker"], check=False
+                    )
+                    self._tmux_run(
+                        ["set-option", "-p", "-u", "-t", pid, "@ccb_agent"], check=False
+                    )
+                if pane_title == title:
+                    self._tmux_run(["select-pane", "-t", pid, "-T", ""], check=False)
+        except Exception as exc:
+            # Best effort by contract: a marker claim must never fail the launch that asked for it.
+            _debug_pane(f"marker claim for {pane_id} ({title}) failed: {exc}")
+
+    def _pane_rows(self, stdout: str) -> list[tuple[str, str, str]]:
+        """`(pane_id, pane_title, @ccb_marker)` for each pane row of one `list-panes` read."""
+        rows: list[tuple[str, str, str]] = []
+        for line in (stdout or "").splitlines():
+            if not line.strip():
+                continue
+            if "\t" in line:
+                parts = line.split("\t", 2)
+                pid = parts[0]
+                title = parts[1] if len(parts) > 1 else ""
+                stable_marker = parts[2] if len(parts) > 2 else ""
+            else:
+                parts = line.split(" ", 1)
+                pid, title = (parts[0], parts[1] if len(parts) > 1 else "")
+                stable_marker = ""
+            rows.append((pid.strip(), title, stable_marker))
+        return rows
 
     def set_pane_user_option(self, pane_id: str, name: str, value: str) -> None:
         """
@@ -613,32 +690,71 @@ class TmuxBackend(TerminalBackend):
         self._tmux_run(["set-option", "-p", "-t", pane_id, opt, value or ""], check=False)
 
     def find_pane_by_title_marker(self, marker: str, cwd_hint: str = "") -> Optional[str]:
+        """The one pane that provably owns `marker`, or None.
+
+        Precedence: a pane whose stable `@ccb_marker` is EXACTLY `marker` wins over a title that
+        merely starts with it, because after a paired->unpaired relaunch a stale
+        `CCB-Codex-<hash>-<slot>` title still prefix-matches the unpaired marker while the live pane
+        carries the exact one. Ambiguity is refused at either level (two exact owners, or two prefix
+        matches): guessing between two panes is how a message reaches a dead shell.
+        """
+        status, pane_id = self.resolve_title_marker(marker)
+        return pane_id if status == "owner" else None
+
+    def resolve_title_marker(self, marker: str) -> tuple[str, str]:
+        """`(status, pane_id)` for `marker`, from ONE listing -- the four outcomes a caller needs.
+
+        `"owner"` is exactly one distinct exact `@ccb_marker` owner (or, with no exact owner at all,
+        exactly one distinct title-prefix match). `"ambiguous"` is two or more claimants at the level
+        that decides. `"absent"` is a readable listing with no match. `"unreadable"` is an empty
+        marker, a failed listing, or a raise; nothing could be concluded either way.
+
+        Callers treat those apart on purpose: a kill may fall back to its recorded pane when nobody
+        claims the marker, but must refuse when several panes do -- picking one is how a live pane
+        gets killed on a stale pane's evidence.
+        """
+        try:
+            matches = self._marker_matches(marker)
+        except Exception as exc:
+            _debug_pane(f"marker lookup for {marker!r} failed: {exc}")
+            return "unreadable", ""
+        if matches is None:
+            return "unreadable", ""
+        exact, fallback = matches
+        if exact:
+            return ("owner", exact[0]) if len(exact) == 1 else ("ambiguous", "")
+        if not fallback:
+            return "absent", ""
+        return ("owner", fallback[0]) if len(fallback) == 1 else ("ambiguous", "")
+
+    def _marker_matches(self, marker: str) -> tuple[list[str], list[str]] | None:
+        """`(exact, fallback)` pane ids claiming `marker`, or None when the listing cannot decide.
+
+        `exact` are panes whose stable `@ccb_marker` equals `marker`; `fallback` are panes whose
+        title merely starts with it. Ids are DISTINCT and in first-seen order: `list-panes -a`
+        reports a window linked into two sessions once per session, so one pane can appear twice,
+        and counting that pane as two claimants would turn an unambiguous owner into a refusal.
+        """
         marker = (marker or "").strip()
         if not marker:
             return None
-        cp = self._tmux_run(
-            ["list-panes", "-a", "-F", "#{pane_id}\t#{pane_title}\t#{@ccb_marker}"],
-            capture=True,
-        )
+        cp = self._tmux_run(["list-panes", "-a", "-F", _TMUX_PANES_FORMAT], capture=True)
         if cp.returncode != 0:
             return None
-        for line in (cp.stdout or "").splitlines():
-            if not line.strip():
+        exact: list[str] = []
+        fallback: list[str] = []
+        for pid, title, stable_marker in self._pane_rows(cp.stdout or ""):
+            if not self._looks_like_pane_id(pid):
                 continue
-            if "\t" in line:
-                parts = line.split("\t", 2)
-                pid = parts[0]
-                title = parts[1] if len(parts) > 1 else ""
-                stable_marker = parts[2] if len(parts) > 2 else ""
-            else:
-                parts = line.split(" ", 1)
-                pid, title = (parts[0], parts[1] if len(parts) > 1 else "")
-                stable_marker = ""
-            if (title or "").startswith(marker) or stable_marker == marker:
-                pid = pid.strip()
-                if self._looks_like_pane_id(pid):
-                    return pid
-        return None
+            if stable_marker == marker:
+                # Exact evidence outranks a title match; a pane seen twice keeps one classification.
+                if pid in fallback:
+                    fallback.remove(pid)
+                if pid not in exact:
+                    exact.append(pid)
+            elif (title or "").startswith(marker) and pid not in exact and pid not in fallback:
+                fallback.append(pid)
+        return exact, fallback
 
     def pane_belongs_to_cwd(self, pane_id: str, work_dir: str) -> bool:
         pane_id = (pane_id or "").strip()

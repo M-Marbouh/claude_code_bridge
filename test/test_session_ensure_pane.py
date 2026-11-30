@@ -1,11 +1,13 @@
+# This repo puts lib/ on sys.path at runtime (test/conftest.py) and ships no pyright
+# configuration, so the workspace-rooted analyzer cannot see these flat imports.
+# pyright: reportMissingImports=false
 from __future__ import annotations
 
 import json
 from pathlib import Path
 
-import pytest
-
 import oaskd_session
+import pytest
 
 
 class FakeBackend:
@@ -240,3 +242,41 @@ def test_respawn_clears_the_claim_of_the_respawned_pane(
     assert ok and pane == "%1"
     assert backend.respawned == ["%1"]
     assert _claims(claims_path) == {}
+
+
+def test_ensure_pane_refuses_when_the_marker_is_claimed_by_more_than_one_pane(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A confirmed-ambiguous marker must stop recovery before anything is sent.
+
+    The recorded pane is alive and in the right directory, so today's flow would rebind (or keep)
+    and type into it. When two panes claim the marker, which pane is this project's is unknowable --
+    a stale pane from a finished launch keeps it -- so recovery refuses and the binding is untouched.
+    """
+    session_path = tmp_path / ".opencode-session"
+    session_path.write_text(json.dumps({
+        "session_id": "test-session",
+        "terminal": "tmux",
+        "pane_id": "%1",
+        "pane_title_marker": "CCB-opencode-test",
+        "work_dir": str(tmp_path),
+        "active": True,
+    }), encoding="utf-8")
+
+    class AmbiguousBackend(FakeBackend):
+        def resolve_title_marker(self, _marker: str) -> tuple[str, str]:
+            return "ambiguous", ""
+
+    fake_backend = AmbiguousBackend(alive_panes={"%1": True})
+    monkeypatch.setattr(oaskd_session, "get_backend_for_session", lambda data: fake_backend)
+
+    sess = oaskd_session.load_project_session(tmp_path)
+    assert sess is not None
+
+    ok, message = sess.ensure_pane()
+    assert ok is False
+    assert message == "Pane marker CCB-opencode-test is claimed by more than one pane"
+
+    # The recorded binding is left exactly as it was: no rebind, no rewrite.
+    data = json.loads(session_path.read_text(encoding="utf-8"))
+    assert data["pane_id"] == "%1"

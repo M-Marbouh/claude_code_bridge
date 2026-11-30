@@ -1,10 +1,12 @@
+# This repo puts lib/ on sys.path at runtime (test/conftest.py) and ships no pyright
+# configuration, so the workspace-rooted analyzer cannot see these flat imports.
+# pyright: reportMissingImports=false
 from __future__ import annotations
 
 import subprocess
 from typing import Any
 
 import pytest
-
 import terminal
 
 
@@ -304,3 +306,242 @@ def test_tmux_kill_pane_prefers_pane_id_over_session(monkeypatch: pytest.MonkeyP
     calls.clear()
     backend.kill_pane("mysession")
     assert calls == [["kill-session", "-t", "mysession"]]
+
+
+# --- stale pane marker: claim and lookup -------------------------------
+
+#: The real shape from the Lenovo incident (hash neutralised): a stale shell pane with an EMPTY title
+#: that kept a finished launch's marker, and the live pane that owns that marker now, listed in that
+#: order (`list-panes -a` puts %46 first, which is why the old first-match lookup returned it).
+_MARKER = "CCB-Claude-0a1b2c3d"
+_STALE_THEN_LIVE = f"%46\t\t{_MARKER}\n%54\t✳ Claude Code\t{_MARKER}\n"
+_STALE_CLAIMED = f"%46\t\t\n%54\t✳ Claude Code\t{_MARKER}\n"
+_SLOT = "0123456789abcdef0123456789abcdef"
+
+
+class _TmuxScript:
+    """A fake `_tmux_run` that records every args list and answers from one pane listing.
+
+    A test changes `listing` between calls to model tmux state moving on between a listing and
+    the writes that follow it.
+    """
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, listing: str, *, returncode: int = 0):
+        self.calls: list[list[str]] = []
+        self._listing = listing
+        self._returncode = returncode
+        backend = terminal.TmuxBackend()
+        monkeypatch.setattr(backend, "_tmux_run", self._run.__get__(backend, terminal.TmuxBackend))
+        self.backend = backend
+
+    def _run(self, args, **kwargs) -> subprocess.CompletedProcess[str]:
+        self.calls.append(list(args))
+        if args[:2] == ["list-panes", "-a"]:
+            return _cp(stdout=self._listing, returncode=self._returncode)
+        return _cp(stdout="")
+
+    def list_panes_calls(self) -> list[list[str]]:
+        return [c for c in self.calls if c[:2] == ["list-panes", "-a"]]
+
+    def unset_calls(self) -> list[list[str]]:
+        return [c for c in self.calls if c[:4] == ["set-option", "-p", "-u", "-t"]]
+
+    def title_resets(self) -> list[list[str]]:
+        return [c for c in self.calls if c[:1] == ["select-pane"] and c[-1] == ""]
+
+
+def test_tmux_lookup_refuses_two_stale_marker_owners_and_then_finds_the_live_pane(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    script = _TmuxScript(monkeypatch, _STALE_THEN_LIVE)
+    # Two panes carry the exact marker: refusing is the only safe answer, never "first listing wins".
+    assert script.backend.find_pane_by_title_marker(_MARKER) is None
+
+    script._listing = _STALE_CLAIMED
+    assert script.backend.find_pane_by_title_marker(_MARKER) == "%54"
+
+
+def test_tmux_claim_clears_another_panes_marker_but_never_the_panes_own(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    script = _TmuxScript(monkeypatch, _STALE_THEN_LIVE)
+    script.backend.set_pane_title("%54", _MARKER)
+
+    unset = script.unset_calls()
+    assert ["set-option", "-p", "-u", "-t", "%46", "@ccb_marker"] in unset
+    assert ["set-option", "-p", "-u", "-t", "%46", "@ccb_agent"] in unset
+    assert not any(c[4] == "%54" for c in unset)
+    # %46's title is empty, not the marker: nothing about its title is touched.
+    assert script.title_resets() == []
+
+
+def test_tmux_claim_resets_a_stale_panes_title_left_as_the_marker(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    script = _TmuxScript(monkeypatch, f"%7\t{_MARKER}\t\n%9\t✳ Claude Code\t{_MARKER}\n")
+    script.backend.set_pane_title("%9", _MARKER)
+
+    assert ["select-pane", "-t", "%7", "-T", ""] in script.calls
+    # %7 has no marker to unset: only its title was stale.
+    assert script.unset_calls() == []
+
+
+def test_tmux_claim_never_touches_a_paired_slot_pane(monkeypatch: pytest.MonkeyPatch) -> None:
+    paired = f"CCB-Codex-0a1b2c3d-{_SLOT}"
+    listing = f"%3\t{paired}\t{paired}\n%9\t✳ Codex\tCCB-Codex-0a1b2c3d\n"
+    script = _TmuxScript(monkeypatch, listing)
+    script.backend.set_pane_title("%9", "CCB-Codex-0a1b2c3d")
+
+    # The unpaired claim is a strict prefix of the paired name: the slot pane survives untouched.
+    assert script.unset_calls() == []
+    assert script.title_resets() == []
+
+    # And the reverse: claiming a slot clears nothing on the sibling slot or the unpaired pane.
+    other = f"CCB-Codex-0a1b2c3d-{'f' * 32}"
+    listing = f"%3\t{paired}\t{paired}\n%4\t{other}\t{other}\n%9\t✳ Codex\tCCB-Codex-0a1b2c3d\n"
+    script = _TmuxScript(monkeypatch, listing)
+    script.backend.set_pane_title("%4", other)
+    assert script.unset_calls() == []
+    assert script.title_resets() == []
+
+
+def test_tmux_lookup_prefers_the_exact_marker_over_a_stale_slot_title(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    paired = f"CCB-Codex-0a1b2c3d-{_SLOT}"
+    # After a paired->unpaired relaunch the stale slot pane still prefix-matches the unpaired marker;
+    # only the live pane carries it exactly, so the exact owner must win.
+    listing = f"%3\t{paired}\t{paired}\n%9\tCCB-Codex-0a1b2c3d\tCCB-Codex-0a1b2c3d\n"
+    script = _TmuxScript(monkeypatch, listing)
+
+    assert script.backend.find_pane_by_title_marker("CCB-Codex-0a1b2c3d") == "%9"
+
+
+def test_tmux_marking_a_title_with_a_trailing_newline_claims_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    script = _TmuxScript(monkeypatch, _STALE_THEN_LIVE)
+    script.backend.set_pane_title("%54", _MARKER + "\n")
+
+    # A title only has to FULLY match the marker shape: a trailing newline is not a project marker.
+    assert script.list_panes_calls() == []
+    assert script.unset_calls() == []
+
+
+def test_tmux_lookup_counts_a_window_linked_into_two_sessions_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # `list-panes -a` lists a window linked into two sessions once PER SESSION: the same pane id
+    # appears twice. That is one claimant, not two -- counting rows would refuse a unique owner.
+    script = _TmuxScript(
+        monkeypatch, f"%54\t✳ Claude Code\t{_MARKER}\n%54\t✳ Claude Code\t{_MARKER}\n"
+    )
+    assert script.backend.find_pane_by_title_marker(_MARKER) == "%54"
+    assert script.backend.resolve_title_marker(_MARKER) == ("owner", "%54")
+
+
+def test_tmux_resolve_counts_a_title_only_pane_listed_twice_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    script = _TmuxScript(
+        monkeypatch, "%54\tCCB-opencode-abc\t\n%54\tCCB-opencode-abc\t\n"
+    )
+    assert script.backend.resolve_title_marker("CCB-opencode") == ("owner", "%54")
+
+
+def test_tmux_resolve_reports_owner_absent_ambiguous_and_unreadable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The four outcomes, kept apart because callers act differently on each.
+
+    "absent" lets a kill fall back to its recorded pane; "ambiguous" must refuse; "unreadable"
+    concludes nothing either way. A lookup alone cannot tell the first two apart.
+    """
+    exclusive = _TmuxScript(monkeypatch, _STALE_CLAIMED)
+    assert exclusive.backend.resolve_title_marker(_MARKER) == ("owner", "%54")
+
+    # Title-prefix only, one match: still a proven owner.
+    prefixed_only = _TmuxScript(monkeypatch, "%7\tCCB-Claude-0a1b2c3d-beta\t\n")
+    assert prefixed_only.backend.resolve_title_marker(_MARKER) == ("owner", "%7")
+
+    absent = _TmuxScript(monkeypatch, "%46\t\t\n")
+    assert absent.backend.resolve_title_marker(_MARKER) == ("absent", "")
+    # A lookup alone cannot tell that apart from a contested marker.
+    assert absent.backend.find_pane_by_title_marker(_MARKER) is None
+
+    two_exact = _TmuxScript(monkeypatch, _STALE_THEN_LIVE)
+    assert two_exact.backend.resolve_title_marker(_MARKER) == ("ambiguous", "")
+    assert two_exact.backend.find_pane_by_title_marker(_MARKER) is None
+
+    two_prefixes = _TmuxScript(monkeypatch, "%1\tCCB-opencode-a\t\n%2\tCCB-opencode-b\t\n")
+    assert two_prefixes.backend.resolve_title_marker("CCB-opencode") == ("ambiguous", "")
+
+    failed = _TmuxScript(monkeypatch, _STALE_THEN_LIVE, returncode=1)
+    assert failed.backend.resolve_title_marker(_MARKER) == ("unreadable", "")
+
+    empty = _TmuxScript(monkeypatch, _STALE_THEN_LIVE)
+    assert empty.backend.resolve_title_marker("") == ("unreadable", "")
+    # No listing is even attempted for an empty marker.
+    assert empty.list_panes_calls() == []
+
+
+def test_tmux_resolve_treats_a_raising_listing_as_unreadable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def exploding(self, args, **kwargs):
+        raise subprocess.TimeoutExpired(args, 5)
+
+    backend = terminal.TmuxBackend()
+    monkeypatch.setattr(backend, "_tmux_run", exploding.__get__(backend, terminal.TmuxBackend))
+
+    # Never raises: an unreadable listing is a verdict, and callers keep their own fallback.
+    assert backend.resolve_title_marker(_MARKER) == ("unreadable", "")
+    assert backend.find_pane_by_title_marker(_MARKER) is None
+
+
+@pytest.mark.parametrize("title", ["CCB-Cmd", "", "CCB-claude"])
+def test_tmux_marking_a_non_project_title_claims_nothing(
+    monkeypatch: pytest.MonkeyPatch, title: str
+) -> None:
+    script = _TmuxScript(monkeypatch, _STALE_THEN_LIVE)
+    script.backend.set_pane_title("%54", title)
+
+    # Exactly today's two writes, and no listing: a shared or hashless title names no project.
+    assert script.list_panes_calls() == []
+    assert [c[:2] for c in script.calls] == [["select-pane", "-t"], ["set-option", "-p"]]
+
+
+def test_tmux_claim_clears_nothing_when_the_listing_fails_or_the_write_did_not_land(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    failed = _TmuxScript(monkeypatch, _STALE_THEN_LIVE, returncode=1)
+    failed.backend.set_pane_title("%54", _MARKER)
+    assert failed.unset_calls() == []
+    assert failed.title_resets() == []
+
+    # The target's own row still shows the OLD marker: the write was not verified, so nothing is
+    # claimed and no other pane can lose its marker on the strength of an unproven write.
+    unverified = _TmuxScript(monkeypatch, f"%46\t\t{_MARKER}\n%54\t✳ Claude Code\t\n")
+    unverified.backend.set_pane_title("%54", _MARKER)
+    assert unverified.unset_calls() == []
+    assert unverified.title_resets() == []
+
+
+def test_tmux_claim_never_raises_when_the_listing_raises(monkeypatch: pytest.MonkeyPatch) -> None:
+    def exploding(self, args, **kwargs):
+        if args[:2] == ["list-panes", "-a"]:
+            raise subprocess.TimeoutExpired(args, 5)
+        return _cp(stdout="")
+
+    backend = terminal.TmuxBackend()
+    monkeypatch.setattr(backend, "_tmux_run", exploding.__get__(backend, terminal.TmuxBackend))
+
+    # Best effort by contract: the launch that asked for the marker is never failed by the claim.
+    backend.set_pane_title("%54", _MARKER)
+
+
+def test_tmux_lookup_refuses_two_title_prefix_matches_with_no_stable_marker(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    script = _TmuxScript(monkeypatch, "%1\tCCB-opencode-a\t\n%2\tCCB-opencode-b\t\n")
+    assert script.backend.find_pane_by_title_marker("CCB-opencode") is None

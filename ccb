@@ -540,6 +540,201 @@ def _cleanup_stale_runtime_dirs(*, exclude: Path | None = None) -> int:
     return removed
 
 
+CODEX_BRIDGE_SCRIPT = "codex_dual_bridge.py"
+
+#: The ratified teardown wait before SIGKILL. Deliberately not overridable: this
+#: budget bounds how long `cleanup()` can stall a launch that is already ending.
+CODEX_BRIDGE_STOP_WAIT_S = 0.5
+
+
+def _pid_argv(pid: int) -> list[str] | None:
+    """`pid`'s argv from `/proc/<pid>/cmdline`, or None when it cannot be read.
+
+    `/proc/<pid>/cmdline` joins argv with NUL and ends with one trailing NUL.
+    Exactly that ONE trailing NUL is stripped; every remaining element is kept
+    verbatim, including empty strings. Dropping empty parts would SHIFT
+    positions, and a shifted argv is how `[python, "", <script>, --runtime-dir,
+    X]` could pass a position-based identity check.
+
+    There is deliberately NO `ps -o args=` fallback: that output is whitespace
+    flattened, so it cannot prove where one argument ends and the next begins,
+    and a flattened string is exactly what a caller could fake. Platforms
+    without /proc get no launcher-side teardown at all; the bridge's own
+    launcher-death exit covers them.
+    """
+    if pid <= 0:
+        return None
+    try:
+        raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+    except Exception:
+        return None
+    if not raw:
+        return None
+    if raw.endswith(b"\0"):
+        raw = raw[:-1]
+    if not raw:
+        return None
+    return [part.decode("utf-8", "replace") for part in raw.split(b"\0")]
+
+
+def _is_codex_bridge_of(pid: int, runtime_dir: Path, bridge_script: Path) -> bool:
+    """True only when `pid`'s argv PROVES it is THIS runtime dir's Codex bridge.
+
+    A pid alone is not identity: `bridge.pid` can outlive its bridge and the pid
+    then belongs to something else. Both launch sites spawn exactly
+
+        [sys.executable, <script>, "--runtime-dir", <runtime>, "--session-id", <id>]
+
+    so identity is proven by POSITION, never by containment: argv[1] must be the
+    launcher's OWN bridge script (`bridge_script`, compared by realpath, not by
+    basename -- a same-named copy elsewhere is a different program) and
+    argv[2:4] must be `--runtime-dir <that dir>`. A process that merely mentions
+    these tokens further along its command line (a wrapper, an interpreter with
+    `-c`, a shell) is not this bridge.
+
+    argv[1] and argv[3] must be ABSOLUTE before anything canonicalizes them: a
+    relative element resolves against THIS process's cwd, so a same-named script
+    launched relative from the repo root would canonicalize to our own script and
+    pass a check that had already lost the information. Both managed spawn sites
+    pass absolute paths (`str(bridge_script)`, and a runtime dir under the
+    absolute temp base), so a relative element is never one of ours.
+    """
+    argv = _pid_argv(pid)
+    if not argv or len(argv) < 4:
+        return False
+    if argv[2] != "--runtime-dir":
+        return False
+    # Before realpath: a relative path is not evidence of anything.
+    if not argv[1] or not os.path.isabs(argv[1]):
+        return False
+    if not argv[3] or not os.path.isabs(argv[3]):
+        return False
+    try:
+        expected_script = os.path.realpath(str(bridge_script))
+    except Exception:
+        return False
+    try:
+        actual_script = os.path.realpath(argv[1])
+    except Exception:
+        return False
+    if not expected_script or actual_script != expected_script:
+        return False
+    try:
+        expected = os.path.realpath(str(runtime_dir))
+    except Exception:
+        return False
+    try:
+        candidate = os.path.realpath(argv[3])
+    except Exception:
+        return False
+    return bool(candidate) and candidate == expected
+
+
+def _pid_is_running(pid: int) -> bool:
+    """`pid` is alive AND not a zombie.
+
+    A terminated child stays visible to `kill(pid, 0)` until it is reaped, so a
+    plain liveness probe would make every bridge ccb started cost the whole wait
+    budget before pretending to need a SIGKILL.
+    """
+    if not _is_pid_alive(pid):
+        return False
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+    except Exception:
+        return True
+    try:
+        # Field 3 follows the parenthesised command name, which may contain spaces.
+        tail = stat[stat.rindex(")") + 1:].split()
+    except ValueError:
+        return True
+    return not tail or tail[0] not in {"Z", "X", "x"}
+
+
+def _signal_codex_bridge(pid: int, sig: int = signal.SIGTERM) -> bool:
+    """Send `sig` to the bridge's process group when it leads one, else to the pid."""
+    try:
+        own_pgrp = os.getpgrp()
+    except Exception:
+        own_pgrp = -1
+    try:
+        pgid = os.getpgid(pid)
+    except ProcessLookupError:
+        return True  # Already gone: that is success.
+    except Exception:
+        pgid = -1
+    try:
+        if pgid == pid and pid != own_pgrp:
+            os.killpg(pid, sig)
+        else:
+            os.kill(pid, sig)
+        return True
+    except ProcessLookupError:
+        return True
+    except Exception:
+        return False
+
+
+def _stop_codex_bridge_pid_file(pid_file: Path, bridge_script: Path) -> bool:
+    """Stop the one bridge recorded in `pid_file`; False when it was not stopped.
+
+    TERM, wait `CODEX_BRIDGE_STOP_WAIT_S`, then KILL -- but only after re-proving
+    identity, because the pid may have been reused while we waited.
+    """
+    try:
+        raw = pid_file.read_text(encoding="utf-8", errors="ignore").strip()
+    except Exception:
+        return False
+    if not raw.isdigit():
+        return False
+    pid = int(raw)
+    if pid <= 1 or pid == os.getpid():
+        return False
+    bridge_dir = pid_file.parent
+    if not _is_codex_bridge_of(pid, bridge_dir, bridge_script):
+        return False
+    if not _signal_codex_bridge(pid, signal.SIGTERM):
+        return False
+    deadline = time.monotonic() + CODEX_BRIDGE_STOP_WAIT_S
+    while time.monotonic() < deadline:
+        if not _pid_is_running(pid):
+            return True
+        time.sleep(0.05)
+    if _is_codex_bridge_of(pid, bridge_dir, bridge_script):
+        _signal_codex_bridge(pid, signal.SIGKILL)
+    return True
+
+
+def _stop_codex_bridges(runtime_dir: Path, bridge_script: Path) -> int:
+    """
+    Stop every Codex bridge recorded under `runtime_dir`; never raises.
+
+    A bridge outlives the panes it injects into, and nothing else stops it: it
+    exits on SIGTERM or on its own once the launcher is gone, but a launcher that
+    dies hard leaves it running (ppid 1) against a runtime dir that gets deleted.
+    Number stopped is returned for tests and diagnostics.
+
+    `bridge_script` is the launcher's own `lib/codex_dual_bridge.py`: identity is
+    only ever granted to THAT file, so a same-named copy elsewhere is refused.
+
+    Covers `<session>/codex/` and every pair slot dir `<session>/<hex>/`.
+    """
+    if os.name == "nt":
+        return 0
+    try:
+        pid_files = sorted(Path(runtime_dir).glob("**/bridge.pid"))
+    except Exception:
+        return 0
+    stopped = 0
+    for pid_file in pid_files:
+        try:
+            if _stop_codex_bridge_pid_file(pid_file, bridge_script):
+                stopped += 1
+        except Exception:
+            continue
+    return stopped
+
+
 def _shrink_ccb_logs() -> int:
     """
     Best-effort log slimming for daemon logs to avoid disk bloat.
@@ -4076,6 +4271,15 @@ class AILauncher:
                 for pane_id in list(self.tmux_panes.values()) + list(self.extra_panes.values()):
                     if pane_id:
                         backend.kill_pane(pane_id)
+
+            # A Codex bridge is not a pane and no pane holds it: with the panes
+            # gone it has no target left, and the runtime dir is about to be
+            # removed under it. Stops only pids whose argv proves ownership of
+            # THIS runtime dir by THIS launcher's bridge script.
+            try:
+                _stop_codex_bridges(self.runtime_dir, self.script_dir / "lib" / CODEX_BRIDGE_SCRIPT)
+            except Exception:
+                pass
 
         if clear_sessions:
             session_files = [

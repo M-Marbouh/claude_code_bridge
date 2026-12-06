@@ -21,7 +21,10 @@ The rules that keep this from becoming authority or durable state:
   with none.
 - A role is shown only while the membership it was claimed from is still
   active in the same pane. A dead or replaced pane drops it.
-- A role name held by another session of the same launch cannot be claimed.
+- A role name held by another session of the same launch cannot be claimed,
+  except a role in `MULTI_HOLDER_ROLES` (today only `implementer`): several
+  sessions of one launch may implement at the same time, while every other
+  role stays exclusive.
 
 One membership projection serves both cases. When a record carries a
 live-session inventory, that inventory is the sole source of members. Only a
@@ -61,6 +64,10 @@ from process_lock import ProviderLock
 
 ROLES_PREFIX = "ccb-roles-"
 ROLE_NAME_RE = re.compile(r"^[a-z][a-z0-9-]{0,31}$")
+# Roles more than one session of a launch may hold at once. Every other role
+# stays exclusive: one holder per launch. Shared with ccb_start_config so a
+# launch config and a live claim agree on exactly which roles may repeat.
+MULTI_HOLDER_ROLES = frozenset({"implementer"})
 ROLE_LOCK_PROVIDER = "ccb-roles"
 ROLE_LOCK_TIMEOUT_S = 10.0
 
@@ -531,9 +538,11 @@ def _refusal_reason(reason: str, member_id: str) -> str:
 def set_own_role(member_id: str, token: str, role: str) -> Tuple[bool, str]:
     """Record (or with role="" clear) the calling session's own role.
 
-    The whole read/check/write runs under a launch-scoped lock so two claims
-    for the same role can never both win, across CLI processes and daemon
-    threads alike.
+    The whole read/check/write runs under a launch-scoped lock, so claims for
+    the same exclusive role can never both win across CLI processes and daemon
+    threads alike. A role in `MULTI_HOLDER_ROLES` is not refused when another
+    session holds it, so several `implementer` claims are all recorded; the
+    lock still serializes every write.
     """
     member_id = _clean(member_id)
     token = _clean(token)
@@ -576,7 +585,7 @@ def set_own_role(member_id: str, token: str, role: str) -> Tuple[bool, str]:
                 (mid for mid, held in current.items() if held == role and mid != member_id),
                 "",
             )
-            if holder:
+            if holder and role not in MULTI_HOLDER_ROLES:
                 return False, f"role '{role}' is already held by another session of this launch"
         claims = {mid: claim for mid, claim in _read_claims(launch_id).items() if mid in current}
         if role:

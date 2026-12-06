@@ -51,6 +51,7 @@ def _install_launch(
     *,
     role_policy: str | None = "enforce",
     probe_roles: bool = True,
+    roles: dict[str, str] | None = None,
 ) -> dict:
     record = json.loads((FIXTURES / "launch_record.json").read_text(encoding="utf-8"))
     claims_doc = json.loads((FIXTURES / "launch_claims.json").read_text(encoding="utf-8"))
@@ -71,7 +72,7 @@ def _install_launch(
         # Pane liveness cannot be true inside a test; the claims themselves
         # are the real fixture. Only the liveness probe is stubbed.
         monkeypatch.setattr(
-            dp, "_current_roles", lambda _record: dict(ROLE_BY_MEMBER)
+            dp, "_current_roles", lambda _record: dict(roles or ROLE_BY_MEMBER)
         )
     return record
 
@@ -236,6 +237,22 @@ def test_to_role_mismatch_under_enforce(tmp_path, monkeypatch):
         _request(record, provider="pi", sender="claude", to_role="ratifier"), "pi"
     )
     assert decision.reason == "target role mismatch: pi is implementer"
+
+
+def test_two_implementer_holders_are_each_reachable_by_provider(tmp_path, monkeypatch):
+    # `implementer` may be held by more than one session of a launch; the lead
+    # still addresses each holder by provider, and --to-role verifies each.
+    record = _install_launch(
+        tmp_path,
+        monkeypatch,
+        roles={CLAUDE_MEMBER: "lead", PI_MEMBER: "implementer", CODEX_MEMBER: "implementer"},
+    )
+    for provider in ("pi", "codex"):
+        decision = dp.evaluate_request(
+            _request(record, provider=provider, sender="claude", to_role="implementer"),
+            provider,
+        )
+        assert decision.allowed, decision.reason
 
 
 def test_enforce_requires_to_role_from_member_senders(tmp_path, monkeypatch):

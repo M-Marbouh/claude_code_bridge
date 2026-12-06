@@ -80,6 +80,29 @@ def test_real_json_launch_shape(tmp_path: Path) -> None:
     assert assignments[-1] == "ratifier"  # anchor = codex
 
 
+# The production shape a second implementer needs: one provider list, a Codex
+# pair split across two roles, and `implementer` held by two different sessions.
+TWO_IMPLEMENTERS_JSON = {
+    "providers": ["codex", "codex", "pi", "claude"],
+    "role_policy": "enforce",
+    "roles": {
+        "codex": ["ratifier", "implementer"],
+        "pi": "implementer",
+        "claude": "lead",
+    },
+}
+
+
+def test_two_sessions_may_both_be_assigned_the_implementer_role(tmp_path: Path) -> None:
+    data = _load_config(tmp_path, json.dumps(TWO_IMPLEMENTERS_JSON) + "\n")
+    assert data["providers"] == ["codex", "codex", "pi", "claude"]
+
+    assignments, error = resolve_roles_for_providers(data, data["providers"])
+
+    assert error == ""
+    assert assignments == ["ratifier", "implementer", "implementer", "lead"]
+
+
 def test_plain_text_cmd_and_annotations_coexist(tmp_path: Path) -> None:
     data = _load_config(tmp_path, "claude=lead, codex=ratifier, cmd\n")
     assert data["providers"] == ["claude", "codex"]
@@ -534,10 +557,11 @@ def test_no_assigned_role_claims_nothing_and_says_nothing(monkeypatch, tmp_path,
 
 
 def test_claim_failure_warns_once_and_names_the_occurrence(monkeypatch, tmp_path, capsys) -> None:
-    reason = "role 'implementer' is already held by another session of this launch"
+    # An exclusive role still refuses a second holder; `implementer` does not.
+    reason = "role 'ratifier' is already held by another session of this launch"
     monkeypatch.setattr(live_roles, "set_own_role", lambda *_args: (False, reason))
     _ccb, launcher = _launcher_for_claims(
-        monkeypatch, tmp_path, ["claude", "codex", "codex"], ["lead", "ratifier", "implementer"]
+        monkeypatch, tmp_path, ["claude", "codex", "codex"], ["lead", "implementer", "ratifier"]
     )
     launcher._launch_slot = 2
     launcher._claim_launch_role()
@@ -546,7 +570,7 @@ def test_claim_failure_warns_once_and_names_the_occurrence(monkeypatch, tmp_path
     assert "codex session 2 of 2" in err
     assert reason in err
     assert err.count("DEGRADED") == 1
-    assert "ccb-role set implementer" in err
+    assert "ccb-role set ratifier" in err
 
 
 def test_claim_without_a_credential_is_reported_not_faked(monkeypatch, tmp_path, capsys) -> None:
@@ -655,6 +679,22 @@ def test_pair_launch_pi_anchor_claims_its_role_from_the_live_inventory(
     anchor = next(s for s in read_inventory(record).sessions if s.provider == "pi")
     assert anchor.active and anchor.pane_id == "%2"
     assert live_roles.roles_for_record(record) == {anchor.live_id: "implementer"}
+    assert capsys.readouterr().err == ""
+
+
+def test_every_implementer_occurrence_claims_at_launch(monkeypatch, tmp_path, capsys) -> None:
+    # `implementer` is the one role a launch may assign to several sessions, so
+    # both Codex occurrences and the Pi anchor claim it without a refusal.
+    launcher = _pair_anchor_launcher(
+        monkeypatch, tmp_path, ["implementer", "implementer", "implementer"]
+    )
+
+    for slot in range(len(launcher.providers)):
+        launcher._launch_slot = slot
+        launcher._claim_launch_role()
+
+    record = load_registry_by_session_id(launcher.session_id)
+    assert sorted(live_roles.roles_for_record(record).values()) == ["implementer"] * 3
     assert capsys.readouterr().err == ""
 
 

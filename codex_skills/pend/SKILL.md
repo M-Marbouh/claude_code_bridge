@@ -39,6 +39,6 @@ pend $ARGUMENTS
 - `/pend codex`
 - `/pend codex 3` — latest three completed current-tab Codex task replies
 - `/pend codex --legacy 3` — explicit provider conversation history
-- `/pend implementer` — task for the member currently holding that role
+- `/pend implementer` — task for the member currently holding that role; a role target needs a unique holder, so when several sessions share the role (possible for `implementer`) the lookup refuses and the exact task ID is the fallback
 - `/pend codex --live-id codex-live-123` — task for that exact current Codex session
 - `/pend 20260711-120000-001-99` — inspect or recover the exact task, including a late final reply

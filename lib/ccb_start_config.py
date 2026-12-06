@@ -6,7 +6,7 @@ from pathlib import Path
 import re
 from typing import Optional, Tuple
 
-from live_roles import ROLE_NAME_RE
+from live_roles import MULTI_HOLDER_ROLES, ROLE_NAME_RE
 from session_utils import legacy_project_config_dir, project_config_dir, safe_write_session
 
 
@@ -229,10 +229,12 @@ def resolve_roles_for_providers(data: dict, providers: list[str]) -> tuple[list[
     the launch's original provider order, and a config error when the roles
     cannot be honoured. Never guesses: a role naming a provider the config
     itself does not list, a role count that does not match the provider's
-    occurrence count, a role assigned to two sessions, or per-occurrence roles
-    for a duplicate provider without occurrence identities are all refused. A
-    role for a provider the config lists but this launch does not start is
-    skipped, and `roles_skipped_for_launch` reports it for the launch note.
+    occurrence count, a role assigned to two sessions (other than a role in
+    `MULTI_HOLDER_ROLES`, which several sessions may hold at once), or
+    per-occurrence roles for a duplicate provider without occurrence
+    identities are all refused. A role for a provider the config lists but
+    this launch does not start is skipped, and `roles_skipped_for_launch`
+    reports it for the launch note.
 
     A launch that starts exactly one agent session applies no role at all: the
     config's shape is still validated above, but its roles are dropped, so
@@ -298,9 +300,10 @@ def resolve_roles_for_providers(data: dict, providers: list[str]) -> tuple[list[
             assignments[index] = roles[occurrence]
 
     duplicated = sorted({role for role in assignments if role and assignments.count(role) > 1})
-    if duplicated:
+    exclusive = [role for role in duplicated if role not in MULTI_HOLDER_ROLES]
+    if exclusive:
         return [], (
-            f"role '{duplicated[0]}' is assigned to more than one session in ccb.config"
+            f"role '{exclusive[0]}' is assigned to more than one session in ccb.config"
         )
     return assignments, ""
 

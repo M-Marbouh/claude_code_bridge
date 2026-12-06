@@ -190,10 +190,20 @@ def test_role_needs_the_sessions_own_credential(pair) -> None:
     assert roles_for_record(_record(path)) == {}
 
 
-def test_a_held_role_cannot_be_claimed_twice(pair) -> None:
-    set_own_role("cx1", "tok-cx1", "ratifier")
-    ok, detail = set_own_role("cx2", "tok-cx2", "ratifier")
+@pytest.mark.parametrize("role", ["ratifier", "lead"])
+def test_a_held_exclusive_role_cannot_be_claimed_twice(pair, role: str) -> None:
+    set_own_role("cx1", "tok-cx1", role)
+    ok, detail = set_own_role("cx2", "tok-cx2", role)
     assert not ok and "already held" in detail
+
+
+def test_two_sessions_can_each_hold_the_implementer_role(pair) -> None:
+    _, path = pair
+    first, first_detail = set_own_role("cx1", "tok-cx1", "implementer")
+    second, second_detail = set_own_role("cx2", "tok-cx2", "implementer")
+    assert first, first_detail
+    assert second, second_detail
+    assert roles_for_record(_record(path)) == {"cx1": "implementer", "cx2": "implementer"}
 
 
 def test_changing_role_replaces_the_old_one(pair) -> None:
@@ -571,10 +581,22 @@ def test_role_claim_write_is_serialized_across_processes(non_pair, tmp_path: Pat
         tmp_path, launch, [launch.members[p] for p in ALL_PROVIDERS], "implementer", barrier
     )
 
+    # `implementer` is a multi-holder role: every concurrent claim survives.
+    assert all(entry["ok"] for entry in results), results
+    roles = roles_for_record(launch.record())
+    assert list(roles.values()) == ["implementer"] * len(ALL_PROVIDERS)
+
+
+def test_exclusive_role_claim_race_still_has_one_winner(non_pair, tmp_path: Path) -> None:
+    launch = non_pair(ALL_PROVIDERS)
+    barrier = tmp_path / "go"
+    results = _run_parallel_claims(
+        tmp_path, launch, [launch.members[p] for p in ALL_PROVIDERS], "lead", barrier
+    )
+
     winners = [entry for entry in results if entry["ok"]]
     assert len(winners) == 1, results
-    roles = roles_for_record(launch.record())
-    assert list(roles.values()) == ["implementer"]
+    assert list(roles_for_record(launch.record()).values()) == ["lead"]
 
 
 def test_unrelated_concurrent_claims_are_all_retained(non_pair, tmp_path: Path) -> None:

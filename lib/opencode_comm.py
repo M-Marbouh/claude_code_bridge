@@ -406,7 +406,9 @@ class OpenCodeLogReader:
       storage/session/<projectID>/ses_*.json
       storage/message/<sessionID>/msg_*.json
       storage/part/<messageID>/prt_*.json
-      ../opencode.db (message/part tables)
+      ../opencode.db (session/message/part tables; both the pre-2.4.6 table
+      names and the session_v2/session_message/session_part generation are
+      supported, detected per table set)
     """
 
     def __init__(
@@ -446,6 +448,9 @@ class OpenCodeLogReader:
             force = 1.0
         self._force_read_interval = min(5.0, max(0.2, force))
         self._db_path_hint: Path | None = None
+        # Cached sqlite_master table names; invalidated when a schema-aware query
+        # comes back empty so an in-place OpenCode upgrade is picked up live.
+        self._db_tables: frozenset[str] | None = None
 
     def _session_dir(self) -> Path:
         return self.root / "session" / self.project_id
@@ -565,6 +570,59 @@ class OpenCodeLogReader:
             except Exception:
                 pass
 
+    # --- OpenCode DB schema handling -------------------------------------
+    # OpenCode 2.4.6 (migration 20261203211648 line) renamed the reader-facing
+    # tables: session -> session_v2, message -> session_message, part ->
+    # session_part. Column changes that matter to this reader:
+    #   session_message stores the message kind ("user"/"assistant"/...) in a
+    #     `type` column; the JSON `data` blob no longer carries it (nor `id`).
+    #   session_part has no `id` column (primary key is message_id+ordinal).
+    # Both schema generations are supported; the table set is detected once and
+    # re-detected when a schema-aware query returns no rows.
+
+    def _db_table_names(self) -> frozenset[str]:
+        if self._db_tables is None:
+            rows = self._fetch_opencode_db_rows(
+                "SELECT name FROM sqlite_master WHERE type = 'table'", ()
+            )
+            self._db_tables = frozenset(
+                str(row["name"]) for row in rows if row["name"]
+            )
+        return self._db_tables
+
+    def _invalidate_db_table_cache(self) -> None:
+        self._db_tables = None
+
+    def _fetch_schema_aware_rows(
+        self, group: tuple[str, ...], query_by_table: dict[str, str], params: tuple[object, ...]
+    ) -> dict[str, list[sqlite3.Row]]:
+        """Query every present table of one schema-generation group.
+
+        Both generations are queried when both are present (a DB can hold
+        sessions split across generations), a missing catalog is re-probed once
+        (the DB can be created after our first poll), and an all-empty result
+        re-probes once so an in-place OpenCode upgrade that swaps table sets
+        while this daemon polls is recovered from instead of being read as a
+        permanently empty (dropped) old table.
+        """
+        rows_by_table: dict[str, list[sqlite3.Row]] = {}
+        for _attempt in (0, 1):
+            tables = self._db_table_names()
+            present = [name for name in group if name in tables]
+            if not present:
+                self._invalidate_db_table_cache()
+                continue
+            for name in present:
+                rows = self._fetch_opencode_db_rows(query_by_table[name], params)
+                if rows:
+                    rows_by_table[name] = rows
+            if rows_by_table:
+                return rows_by_table
+            # Either the tables are genuinely empty or they were just replaced;
+            # re-probe the schema once before giving up.
+            self._invalidate_db_table_cache()
+        return rows_by_table
+
     @staticmethod
     def _message_sort_key(m: dict) -> tuple[int, float, str]:
         created = (m.get("time") or {}).get("created")
@@ -660,8 +718,18 @@ class OpenCodeLogReader:
         if not candidates:
             return None
 
-        # Fetch more sessions to ensure we find matches even if other projects are more active
-        rows = self._fetch_opencode_db_rows("SELECT * FROM session ORDER BY time_updated DESC LIMIT 200", ())
+        # Fetch more sessions to ensure we find matches even if other projects are more active.
+        # Both table generations are read when both exist (sessions can be split
+        # across generations after an in-place upgrade).
+        rows_by_table = self._fetch_schema_aware_rows(
+            ("session_v2", "session"),
+            {
+                "session": "SELECT id, directory, time_updated FROM session ORDER BY time_updated DESC LIMIT 200",
+                "session_v2": "SELECT id, directory, time_updated FROM session_v2 ORDER BY time_updated DESC LIMIT 200",
+            },
+            (),
+        )
+        rows = [row for name in ("session_v2", "session") for row in rows_by_table.get(name, ())]
 
         best_match: dict | None = None
         best_updated = -1
@@ -825,9 +893,10 @@ class OpenCodeLogReader:
         return None
 
     def _read_messages(self, session_id: str) -> List[dict]:
-        messages = self._read_messages_from_db(session_id)
+        messages, pre_sorted = self._read_messages_from_db(session_id)
         if messages:
-            messages.sort(key=self._message_sort_key)
+            if not pre_sorted:
+                messages.sort(key=self._message_sort_key)
             return messages
 
         messages = self._read_messages_from_files(session_id)
@@ -851,42 +920,65 @@ class OpenCodeLogReader:
             messages.append(payload)
         return messages
 
-    def _read_messages_from_db(self, session_id: str) -> List[dict]:
-        rows = self._fetch_opencode_db_rows(
-            """
-            SELECT id, session_id, time_created, time_updated, data
-            FROM message
-            WHERE session_id = ?
-            ORDER BY time_created ASC, time_updated ASC, id ASC
-            """,
+    def _read_messages_from_db(self, session_id: str) -> tuple[List[dict], bool]:
+        """Returns (messages, pre_sorted). pre_sorted is True when the rows come
+        from a single session_message query, whose `seq` order is OpenCode's own
+        canonical message order and must not be re-sorted by timestamp/id (ties
+        would let a string id outrank a later sequence)."""
+        rows_by_table = self._fetch_schema_aware_rows(
+            ("session_message", "message"),
+            {
+                "message": """
+                    SELECT id, session_id, time_created, time_updated, data
+                    FROM message
+                    WHERE session_id = ?
+                    ORDER BY time_created ASC, time_updated ASC, id ASC
+                """,
+                # session_message (OpenCode >= 2.4.6): the message kind lives in
+                # the `type` column; the data blob omits `type` and `id`. Order
+                # by `seq`, OpenCode's per-session message sequence.
+                "session_message": """
+                    SELECT id, session_id, type, seq, time_created, time_updated, data
+                    FROM session_message
+                    WHERE session_id = ?
+                    ORDER BY seq ASC
+                """,
+            },
             (session_id,),
         )
-        if not rows:
-            return []
+        if not rows_by_table:
+            return [], False
 
         messages: list[dict] = []
-        for row in rows:
-            payload = self._load_json_blob(row["data"])
-            if not payload:
-                payload = {}
+        for table, rows in rows_by_table.items():
+            is_v2 = table == "session_message"
+            for row in rows:
+                payload = self._load_json_blob(row["data"])
+                if not payload:
+                    payload = {}
 
-            payload.setdefault("id", row["id"])
-            payload.setdefault("sessionID", row["session_id"])
-            time_data = payload.get("time")
-            if not isinstance(time_data, dict):
-                time_data = {}
-            if time_data.get("created") is None:
-                time_data["created"] = row["time_created"]
-            if time_data.get("updated") is None:
-                time_data["updated"] = row["time_updated"]
-            payload["time"] = time_data
-            messages.append(payload)
-        return messages
+                payload.setdefault("id", row["id"])
+                payload.setdefault("sessionID", row["session_id"])
+                if is_v2:
+                    payload.setdefault("role", row["type"])
+                time_data = payload.get("time")
+                if not isinstance(time_data, dict):
+                    time_data = {}
+                if time_data.get("created") is None:
+                    time_data["created"] = row["time_created"]
+                if time_data.get("updated") is None:
+                    time_data["updated"] = row["time_updated"]
+                payload["time"] = time_data
+                messages.append(payload)
+
+        pre_sorted = list(rows_by_table) == ["session_message"]
+        return messages, pre_sorted
 
     def _read_parts(self, message_id: str) -> List[dict]:
-        parts = self._read_parts_from_db(message_id)
+        parts, pre_sorted = self._read_parts_from_db(message_id)
         if parts:
-            parts.sort(key=self._part_sort_key)
+            if not pre_sorted:
+                parts.sort(key=self._part_sort_key)
             return parts
 
         parts = self._read_parts_from_files(message_id)
@@ -910,38 +1002,112 @@ class OpenCodeLogReader:
             parts.append(payload)
         return parts
 
-    def _read_parts_from_db(self, message_id: str) -> List[dict]:
+    def _read_v2_inline_parts(self, message_id: str) -> List[dict]:
+        """Read assistant content directly from session_message.data.
+
+        The `content` array inside the message blob is the source of truth; the
+        session_part projection is derived from it and can lag during streaming
+        or be absent entirely, which would hide an inline CCB_DONE from reply
+        polling. Content-array order is OpenCode's canonical part order.
+        """
         rows = self._fetch_opencode_db_rows(
-            """
-            SELECT id, message_id, session_id, time_created, time_updated, data
-            FROM part
-            WHERE message_id = ?
-            ORDER BY time_created ASC, time_updated ASC, id ASC
-            """,
+            "SELECT session_id, data FROM session_message WHERE id = ?",
             (message_id,),
         )
         if not rows:
             return []
+        row = rows[0]
+        payload = self._load_json_blob(row["data"])
+        content = payload.get("content") if isinstance(payload, dict) else None
+        if not isinstance(content, list):
+            return []
 
         parts: list[dict] = []
-        for row in rows:
-            payload = self._load_json_blob(row["data"])
-            if not payload:
-                payload = {}
-
-            payload.setdefault("id", row["id"])
-            payload.setdefault("messageID", row["message_id"])
-            payload.setdefault("sessionID", row["session_id"])
-            time_data = payload.get("time")
-            if not isinstance(time_data, dict):
-                time_data = {}
-            if time_data.get("start") is None:
-                time_data["start"] = row["time_created"]
-            if time_data.get("updated") is None:
-                time_data["updated"] = row["time_updated"]
-            payload["time"] = time_data
-            parts.append(payload)
+        for index, item in enumerate(content):
+            if not isinstance(item, dict):
+                continue
+            item = dict(item)
+            item.setdefault("id", f"{message_id}:{index}")
+            item.setdefault("messageID", message_id)
+            item.setdefault("sessionID", row["session_id"])
+            parts.append(item)
         return parts
+
+    def _read_parts_from_db(self, message_id: str) -> tuple[List[dict], bool]:
+        """Returns (parts, pre_sorted). pre_sorted is True when the order comes
+        from OpenCode itself (inline content order or the session_part
+        projection's ordinal order) and must not be re-sorted by timestamp/id
+        (ties would let a string id outrank a later ordinal)."""
+        rows_by_table = self._fetch_schema_aware_rows(
+            ("session_part", "part"),
+            {
+                "part": """
+                    SELECT id, message_id, session_id, time_created, time_updated, data
+                    FROM part
+                    WHERE message_id = ?
+                    ORDER BY time_created ASC, time_updated ASC, id ASC
+                """,
+                # session_part (OpenCode >= 2.4.6): no `id` column (primary key is
+                # message_id+ordinal); `ordinal` is the projection order.
+                "session_part": """
+                    SELECT message_id, session_id, ordinal, time_created, time_updated, data
+                    FROM session_part
+                    WHERE message_id = ?
+                    ORDER BY ordinal ASC
+                """,
+            },
+            (message_id,),
+        )
+
+        # v2 first: inline content is authoritative when present.
+        if "session_message" in self._db_table_names():
+            inline = self._read_v2_inline_parts(message_id)
+            if inline:
+                return inline, True
+
+        if "session_part" in rows_by_table:
+            parts: list[dict] = []
+            for row in rows_by_table["session_part"]:
+                payload = self._load_json_blob(row["data"])
+                if not payload:
+                    payload = {}
+
+                payload.setdefault("id", f'{row["message_id"]}:{row["ordinal"]}')
+                payload.setdefault("messageID", row["message_id"])
+                payload.setdefault("sessionID", row["session_id"])
+                time_data = payload.get("time")
+                if not isinstance(time_data, dict):
+                    time_data = {}
+                if time_data.get("start") is None:
+                    time_data["start"] = row["time_created"]
+                if time_data.get("updated") is None:
+                    time_data["updated"] = row["time_updated"]
+                payload["time"] = time_data
+                parts.append(payload)
+            return parts, True
+
+        if "part" in rows_by_table:
+            legacy_parts: list[dict] = []
+            for row in rows_by_table["part"]:
+                payload = self._load_json_blob(row["data"])
+                if not payload:
+                    payload = {}
+
+                payload.setdefault("id", row["id"])
+                payload.setdefault("messageID", row["message_id"])
+                payload.setdefault("sessionID", row["session_id"])
+                time_data = payload.get("time")
+                if not isinstance(time_data, dict):
+                    time_data = {}
+                if time_data.get("start") is None:
+                    time_data["start"] = row["time_created"]
+                if time_data.get("updated") is None:
+                    time_data["updated"] = row["time_updated"]
+                payload["time"] = time_data
+                legacy_parts.append(payload)
+            return legacy_parts, False
+
+        return [], False
 
     @staticmethod
     def _extract_text(parts: List[dict], allow_reasoning_fallback: bool = True) -> str:

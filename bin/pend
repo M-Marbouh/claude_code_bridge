@@ -53,6 +53,7 @@ PROVIDER_PENDS = {
     "claude": "lpend",
     "hermes": "",
     "pi": "",
+    "mswea": "",
 }
 TASK_ID_RE = re.compile(r"^\d{8}-\d{6}-\d{3}-\d+(?:-\d+)?$")
 PEER_PROVIDERS = {
@@ -94,7 +95,7 @@ class OverlayItem:
 
 
 def _legacy_pend(provider: str, extra: list[str]) -> int:
-    if provider in {"hermes", "pi"}:
+    if provider in {"hermes", "pi", "mswea"}:
         print(f"[ERROR] {provider.capitalize()} legacy overlay is unavailable; use an exact task ID or normal pend routing.", file=sys.stderr)
         return EXIT_ERROR
     pend_path = script_dir / PROVIDER_PENDS[provider]

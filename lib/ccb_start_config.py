@@ -20,7 +20,7 @@ class StartConfig:
     path: Optional[Path] = None
 
 
-_ALLOWED_PROVIDERS = {"codex", "gemini", "opencode", "claude", "hermes", "pi"}
+_ALLOWED_PROVIDERS = {"codex", "gemini", "opencode", "claude", "hermes", "pi", "mswea"}
 
 
 def _parse_tokens(raw: str) -> list[str]:

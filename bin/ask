@@ -6,7 +6,7 @@ Usage:
     ask <provider> [options] <message>
 
 Providers:
-    gemini, codex, opencode, claude, hermes, pi
+    gemini, codex, opencode, claude, hermes, pi, mswea
 
 Modes:
     Default (async):  Background task with hook callback
@@ -37,6 +37,7 @@ PROVIDER_DISPLAY = {
     "opencode": "OpenCode",
     "hermes": "Hermes",
     "pi": "Pi",
+    "mswea": "mini-SWE-agent",
 }
 
 
@@ -131,6 +132,7 @@ PROVIDER_DAEMONS = {
     # Hermes runs through the unified askd adapter and has no provider daemon.
     "hermes": "",
     "pi": "",
+    "mswea": "",
 }
 
 # Providers a cross-project peer message may be addressed to. Pi is here for LOCAL peer messaging
@@ -1179,7 +1181,7 @@ def _usage() -> None:
     print("       ask --peer <target> [options] <message>", file=sys.stderr)
     print("", file=sys.stderr)
     print("Providers:", file=sys.stderr)
-    print("  gemini, codex, opencode, claude, hermes, pi", file=sys.stderr)
+    print("  gemini, codex, opencode, claude, hermes, pi, mswea", file=sys.stderr)
     print("", file=sys.stderr)
     print("Options:", file=sys.stderr)
     print("  -h, --help              Show this help message", file=sys.stderr)
@@ -2189,7 +2191,7 @@ def main(argv: list[str]) -> int:
 
     daemon_cmd = PROVIDER_DAEMONS[raw_provider]
     provider = raw_provider
-    if provider in {"hermes", "pi"} and not _use_unified_daemon():
+    if provider in {"hermes", "pi", "mswea"} and not _use_unified_daemon():
         print(f"[ERROR] {display_name(provider)} requires the unified askd daemon", file=sys.stderr)
         return EXIT_ERROR
 
@@ -2315,6 +2317,12 @@ def main(argv: list[str]) -> int:
                 return EXIT_ERROR
             continue
         parts.append(token)
+
+    # mswea is one-shot per ask: a one-way --notify has no turn to run and no
+    # reply contract, so it is refused rather than silently doing nothing.
+    if provider == "mswea" and notify_mode:
+        print("[ERROR] mswea does not support --notify in this version; use a normal ask.", file=sys.stderr)
+        return EXIT_ERROR
 
     if resend_seen:
         if not peer_live_id_seen:

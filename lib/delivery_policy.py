@@ -604,6 +604,11 @@ def load_session_binding(provider: str, work_dir: str | Path) -> Any:
 
             loaded = load_session_file(directory)
             return loaded[1] if loaded else None
+        if provider == "mswea":
+            from mswea_comm import load_session_file
+
+            loaded = load_session_file(directory)
+            return loaded[1] if loaded else None
     except Exception as exc:
         _debug(f"delivery policy: could not load a {provider} session binding: {exc}")
     return None

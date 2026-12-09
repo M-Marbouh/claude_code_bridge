@@ -19,6 +19,7 @@ CCB_SESSION_FILENAMES = (
     ".opencode-session",
     ".hermes-session",
     ".pi-session",
+    ".mswea-session",
 )
 
 

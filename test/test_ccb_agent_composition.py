@@ -135,6 +135,54 @@ def test_hermes_launch_is_pinned_and_session_records_effective_home(monkeypatch,
     assert recorded["state_db_path"] == str((hermes_home / "state.db").resolve())
 
 
+def test_mswea_launch_is_a_pinned_viewer(monkeypatch, tmp_path: Path) -> None:
+    ccb = _load_ccb_module()
+    launcher = _launcher(
+        ccb, monkeypatch, tmp_path, launch_args={"mswea": "--model not-allowed"}
+    )
+    launcher.project_root = tmp_path
+    command = launcher._get_start_cmd("mswea")
+    assert "ccb-mswea-viewer" in command.agent_command
+    assert "--log" in command.agent_command
+    assert "--model" not in command.agent_command
+    assert launcher._compose_agent_shell("mswea", command) == command.agent_command
+
+
+def test_mswea_session_records_paths_and_no_config_values(monkeypatch, tmp_path: Path) -> None:
+    ccb = _load_ccb_module()
+    launcher = _launcher(ccb, monkeypatch, tmp_path)
+    launcher.session_id = "ai-test"
+    launcher.project_root = tmp_path
+    launcher.invocation_dir = tmp_path
+    launcher.terminal_type = "tmux"
+    launcher._live_slots = []
+    launcher._project_session_file = lambda _name: tmp_path / ".ccb" / ".mswea-session"
+    launcher._maybe_start_provider_daemon = lambda _provider: None
+    launcher._auto_prune_session_records = lambda: None
+    monkeypatch.setattr(ccb, "upsert_registry", lambda _record: True)
+    monkeypatch.setenv("CCB_MSWEA_CONFIG", str(tmp_path / "user" / "mswea.json"))
+    import mswea_comm
+
+    monkeypatch.setattr(
+        mswea_comm, "session_runtime_dir", lambda _sid: tmp_path / "home" / ".ccb" / "mswea" / "ai-test"
+    )
+
+    assert launcher._write_mswea_session(
+        tmp_path / "runtime", None, pane_id="%1", start_cmd="ccb-mswea-viewer --log x"
+    )
+    import json
+
+    recorded = json.loads((tmp_path / ".ccb" / ".mswea-session").read_text())
+    assert recorded["state_path"].startswith(
+        str(tmp_path / "home" / ".ccb" / "mswea" / "ai-test")
+    )
+    assert recorded["state_path"].endswith("state.json")
+    assert recorded["view_log"].endswith("view.log")
+    assert recorded["config_path"] == str(tmp_path / "user" / "mswea.json")
+    assert "mini_config" not in recorded
+    assert "model_name" not in json.dumps(recorded)
+
+
 def test_every_agent_launcher_routes_through_the_typed_seam() -> None:
     tree = ast.parse(CCB_PATH.read_text(encoding="utf-8"), filename=str(CCB_PATH))
     launcher = next(

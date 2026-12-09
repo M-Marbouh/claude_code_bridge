@@ -750,6 +750,17 @@ class UnifiedAskDaemon:
                     "accepted": False,
                 }
 
+        # J2b (mswea only): bind the launch at ACCEPTANCE. An unrouted mswea
+        # ask records the session id it was accepted against; the adapter
+        # refuses if the session it loads at run time is a different one.
+        mswea_session_id = ""
+        if provider == "mswea" and not route.present and not peer_destination.present:
+            try:
+                accepted = adapter.load_session(Path(str(msg.get("work_dir") or "")))
+                if isinstance(accepted, dict):
+                    mswea_session_id = str(accepted.get("session_id") or "")
+            except Exception:
+                mswea_session_id = ""
         try:
             request = ProviderRequest(
                 client_id=str(msg.get("id") or ""),
@@ -782,6 +793,7 @@ class UnifiedAskDaemon:
                 reply_to=reply_to,
                 peer_delivery=peer_delivery,
                 paste_deadline_s=paste_deadline_s,
+                mswea_session_id=mswea_session_id,
             )
         except Exception as exc:
             return {
@@ -810,6 +822,53 @@ class UnifiedAskDaemon:
                 "reply": (
                     "Pi peer delivery needs a verified live Pi pane; this request carries no "
                     "endpoint identity, so nothing was sent."
+                ),
+                "accepted": False,
+            }
+
+        # mswea is one-shot and local-only in v1. A peer delivery has no
+        # verified cross-project endpoint contract, and a one-way notify has no
+        # turn to run and no reply to wait for: both fail closed HERE, at the
+        # real ingress, before anything is queued (the adapter refuses too).
+        if provider == "mswea" and (request.peer_delivery or request.delivery_only):
+            reason = (
+                "Cross-project peer delivery to mswea is not supported in this version; "
+                "nothing was run."
+                if request.peer_delivery
+                else "mswea does not support one-way notify in this version; use a normal ask "
+                "that waits for a reply."
+            )
+            _write_log(
+                f"[WARN] refused request provider=mswea req_id={request.req_id or '-'} "
+                f"reason={'peer_delivery' if request.peer_delivery else 'delivery_only'}"
+            )
+            return {
+                "type": "ask.response",
+                "v": 1,
+                "id": request.client_id,
+                "req_id": request.req_id or "",
+                "exit_code": 1,
+                "reply": reason,
+                "accepted": False,
+            }
+
+        if (
+            provider == "mswea"
+            and not route.present
+            and not peer_destination.present
+            and not mswea_session_id
+        ):
+            _write_log(
+                f"[WARN] refused mswea ask with no session to bind req_id={msg.get('req_id') or '-'}"
+            )
+            return {
+                "type": "ask.response",
+                "v": 1,
+                "id": msg.get("id"),
+                "req_id": str(msg.get("req_id") or ""),
+                "exit_code": 1,
+                "reply": (
+                    "no active mswea session to bind this ask to; start `ccb mswea` and retry"
                 ),
                 "accepted": False,
             }

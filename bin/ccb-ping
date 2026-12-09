@@ -6,7 +6,7 @@ Usage:
     ccb-ping <provider> [--session-file FILE] [--autostart]
 
 Providers:
-    gemini, codex, opencode, claude, hermes, pi
+    gemini, codex, opencode, claude, hermes, pi, mswea
 """
 
 import sys
@@ -37,13 +37,14 @@ PROVIDER_COMMS = {
     "claude": ("claude_comm", "ClaudeCommunicator"),
     "hermes": ("hermes_comm", "HermesCommunicator"),
     "pi": ("pi_comm", "PiCommunicator"),
+    "mswea": ("mswea_comm", "MsweaCommunicator"),
 }
 
 def _usage():
     print("Usage: ccb-ping <provider> [--session-file FILE] [--autostart]", file=sys.stderr)
     print("", file=sys.stderr)
     print("Providers:", file=sys.stderr)
-    print("  gemini, codex, opencode, claude, hermes, pi", file=sys.stderr)
+    print("  gemini, codex, opencode, claude, hermes, pi, mswea", file=sys.stderr)
 
 
 def _resolve_work_dir(session_file: str | None) -> Path:
@@ -169,6 +170,7 @@ def main():
                     OASK_CLIENT_SPEC,
                     HASK_CLIENT_SPEC,
                     PI_CLIENT_SPEC,
+                    MSWEA_CLIENT_SPEC,
                 )
 
                 specs = {
@@ -178,6 +180,7 @@ def main():
                     "claude": LASK_CLIENT_SPEC,
                     "hermes": HASK_CLIENT_SPEC,
                     "pi": PI_CLIENT_SPEC,
+                    "mswea": MSWEA_CLIENT_SPEC,
                 }
 
                 spec = specs.get(provider)

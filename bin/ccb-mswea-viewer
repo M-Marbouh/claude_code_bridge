@@ -1,0 +1,132 @@
+#!/usr/bin/env python3
+"""ccb-mswea-viewer - follow a mini-SWE-agent session log in a CCB pane.
+
+This pane is a VIEWER, not an agent. It receives no pasted text and runs no
+model. The askd adapter runs the real one-shot runner and appends progress and
+the final reply to the log this process follows (`tail -F` semantics).
+
+Usage:
+    ccb-mswea-viewer --log PATH [--title TITLE]
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import signal
+import sys
+import time
+from pathlib import Path
+
+_ANSI_OSC_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+_ANSI_CSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+_ANSI_OTHER_RE = re.compile(r"\x1b[@-Z\\-_]")
+_CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+
+
+def _sanitize(text: str) -> str:
+    text = _ANSI_OSC_RE.sub("", text)
+    text = _ANSI_CSI_RE.sub("", text)
+    text = _ANSI_OTHER_RE.sub("", text)
+    return _CONTROL_RE.sub("", text)
+
+
+def _set_title(title: str) -> None:
+    if not title:
+        return
+    safe = _sanitize(title)
+    sys.stdout.write(f"\x1b]0;{safe}\x07")
+    sys.stdout.flush()
+
+
+def _write_pid_file(path: Path) -> None:
+    temp = path.with_name(path.name + ".tmp")
+    temp.write_text(str(os.getpid()) + "\n", encoding="utf-8")
+    os.replace(temp, path)
+
+
+def _remove_pid_file(path: Path) -> None:
+    try:
+        if path.read_text(encoding="utf-8").strip() == str(os.getpid()):
+            path.unlink()
+    except OSError:
+        pass
+
+
+def _exit_on_signal(_signum, _frame) -> None:
+    raise SystemExit(0)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Follow a mini-SWE-agent CCB session log.")
+    parser.add_argument("--log", required=True, help="session view log to follow")
+    parser.add_argument("--title", default="", help="terminal title to set")
+    args = parser.parse_args(argv)
+
+    _set_title(args.title)
+    path = Path(args.log).expanduser()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch(exist_ok=True)
+    except OSError as exc:
+        print(f"ccb-mswea-viewer: cannot open {path}: {exc}", file=sys.stderr)
+        return 1
+
+    # G6: a pane can outlive this process (WezTerm keep-open). The pid file is
+    # what lets the adapter tell a live viewer from a leftover pane.
+    pid_file = path.parent / "viewer.pid"
+    try:
+        _write_pid_file(pid_file)
+    except OSError:
+        pid_file = Path("")
+    for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        try:
+            signal.signal(signum, _exit_on_signal)
+        except (OSError, ValueError):
+            pass
+
+    print(f"mini-SWE-agent session log: {path}")
+    print("Waiting for asks... (this pane is a viewer; use `ask mswea` from another pane)")
+    sys.stdout.flush()
+
+    position = 0
+    idle_since = time.monotonic()
+    try:
+        while True:
+            try:
+                with path.open("rb") as handle:
+                    handle.seek(position)
+                    chunk = handle.read()
+                    position = handle.tell()
+            except OSError:
+                chunk = b""
+            if chunk:
+                text = _sanitize(chunk.decode("utf-8", errors="replace"))
+                if text:
+                    sys.stdout.write(text)
+                    if not text.endswith("\n"):
+                        sys.stdout.write("\n")
+                    sys.stdout.flush()
+                idle_since = time.monotonic()
+            else:
+                # If the log was rotated or truncated, restart from the top.
+                try:
+                    if path.stat().st_size < position:
+                        position = 0
+                except OSError:
+                    pass
+                if time.monotonic() - idle_since >= 30.0:
+                    sys.stdout.write(".\n")
+                    sys.stdout.flush()
+                    idle_since = time.monotonic()
+            time.sleep(0.4)
+    finally:
+        if pid_file != Path(""):
+            _remove_pid_file(pid_file)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(0)

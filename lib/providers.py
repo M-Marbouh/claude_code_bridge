@@ -79,7 +79,7 @@ PI_SPEC = ProviderDaemonSpec(
 # Pi joins them: a long Pi turn keeps writing its session JSONL, so waiting on
 # transcript growth (plus its own busy signal) is exactly what Codex does. An
 # explicit --timeout keeps wall-clock semantics for every provider.
-PROGRESS_MODE_PROVIDERS = frozenset({"codex", "hermes", "pi"})
+PROGRESS_MODE_PROVIDERS = frozenset({"codex", "hermes", "pi", "mswea"})
 
 
 LASKD_SPEC = ProviderDaemonSpec(
@@ -157,6 +157,21 @@ PI_CLIENT_SPEC = ProviderClientSpec(
     autostart_env_legacy="CCB_AUTO_ASKD",
     state_file_env="CCB_ASKD_STATE_FILE",
     session_filename=".pi-session",
+    daemon_bin_name="askd",
+    daemon_module="askd.daemon",
+)
+
+
+# mini-SWE-agent is headless: the viewer pane exists so registry, live-session
+# inventory, roles and teardown work unchanged, but the adapter never pastes
+# into it. It shares the unified askd daemon like Hermes and Pi.
+MSWEA_CLIENT_SPEC = ProviderClientSpec(
+    protocol_prefix="ask",
+    enabled_env="CCB_ASKD",
+    autostart_env_primary="CCB_ASKD_AUTOSTART",
+    autostart_env_legacy="CCB_AUTO_ASKD",
+    state_file_env="CCB_ASKD_STATE_FILE",
+    session_filename=".mswea-session",
     daemon_bin_name="askd",
     daemon_module="askd.daemon",
 )

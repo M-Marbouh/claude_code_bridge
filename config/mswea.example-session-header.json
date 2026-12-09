@@ -1,0 +1,22 @@
+{
+  "python": "",
+  "command_prefix": [],
+  "mini_config": [
+    "mini.yaml",
+    "model.model_name=openai/<model>",
+    "model.model_kwargs.api_base=https://gateway.example/v1",
+    "model.model_kwargs.extra_headers.x-opencode-session={session_id}",
+    "model.model_kwargs.extra_headers.User-Agent=ccb-mswea"
+  ],
+  "environment": "docker",
+  "allow_unsandboxed": false,
+  "docker": {
+    "image": "debian:bookworm-slim",
+    "network": "none",
+    "memory": "",
+    "cpus": ""
+  },
+  "step_limit": 50,
+  "wall_time_s": 1800,
+  "model_retries": 3
+}

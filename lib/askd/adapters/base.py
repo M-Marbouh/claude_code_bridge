@@ -8,7 +8,7 @@ import threading
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Optional, Protocol, TypeVar
+from typing import Any, Callable, Optional, Protocol
 
 from providers import ProviderDaemonSpec
 
@@ -296,6 +296,11 @@ class ProviderRequest:
     #: inferring it from `delivery_only`, which a LOCAL one-way notify also sets. Inert for every
     #: provider except Pi, whose peer delivery fails closed (A5).
     peer_delivery: bool = False
+    #: mswea-only launch binding: the destination session id this request was
+    #: ACCEPTED against. Empty for every other provider, and for a routed mswea
+    #: ask (validate_route already covers those), so their requests are
+    #: byte-identical to before this field existed.
+    mswea_session_id: str = ""
     #: The ABSOLUTE wall-clock instant (epoch seconds) after which a Pi peer delivery may no longer
     #: START a paste (A1). Fixed by `bin/ccb-bridge-ask` at ITS start and carried through the
     #: daemon, so daemon discovery, the preflight and askd's own queue/wait can never stretch the

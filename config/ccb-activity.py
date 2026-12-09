@@ -49,7 +49,7 @@ from typing import Any, Iterable, Optional
 DEFAULT_DEADLINE_S = 1.0
 DEFAULT_CACHE_TTL_S = 2.0
 
-PROVIDER_ORDER = ("claude", "codex", "gemini", "opencode", "hermes", "pi")
+PROVIDER_ORDER = ("claude", "codex", "gemini", "opencode", "hermes", "pi", "mswea")
 PROVIDER_LABEL = {
     "claude": "C",
     "codex": "X",
@@ -57,6 +57,7 @@ PROVIDER_LABEL = {
     "opencode": "O",
     "hermes": "H",
     "pi": "P",
+    "mswea": "M",
 }
 
 

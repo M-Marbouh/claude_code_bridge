@@ -1,0 +1,1 @@
+BadRequestError: litellm.BadRequestError: OpenAIException - Request is missing x-opencode-session and cannot be routed efficiently. Please see https://opencode.ai/docs/console/go/#where-can-i-use-it.

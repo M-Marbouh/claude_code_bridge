@@ -12,7 +12,7 @@ Usage:
 Environment:
     CCB_COMPLETION_HOOK_ENABLED: Set to "0" to disable (default: "1")
     CCB_COMPLETION_HOOK_TIMEOUT: Timeout in seconds (default: 5)
-    CCB_CALLER: Who initiated the request (claude/codex/gemini/opencode/hermes/email)
+    CCB_CALLER: Who initiated the request (claude/codex/gemini/opencode/hermes/pi/mswea/email)
     CCB_EMAIL_REQ_ID: Request ID for email replies
     CCB_EMAIL_MSG_ID: Original email Message-ID for threading
     CCB_EMAIL_FROM: Original sender email address
@@ -539,6 +539,7 @@ def main() -> int:
         "opencode": "OpenCode",
         "hermes": "Hermes",
         "pi": "Pi",
+        "mswea": "mini-SWE-agent",
         "peer-claude": "Peer Claude",
         "peer-codex": "Peer Codex",
     }
@@ -626,6 +627,7 @@ def main() -> int:
             "opencode": ".opencode-session",
             "hermes": ".hermes-session",
             "pi": ".pi-session",
+            "mswea": ".mswea-session",
         }
         session_filename = session_files.get(caller, ".claude-session")
 

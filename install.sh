@@ -123,6 +123,7 @@ SCRIPTS_TO_LINK=(
   bin/pend
   bin/autonew
   bin/ccb-completion-hook
+  bin/ccb-mswea-viewer
   bin/maild
   bin/ctx-transfer
   ccb

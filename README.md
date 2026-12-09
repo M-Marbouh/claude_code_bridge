@@ -37,6 +37,46 @@ ccb codex claude
 
 Available providers are `claude`, `codex`, `gemini`, `opencode`, `hermes`, and `pi`. Gemini CLI was retired for individual accounts on 2026-06-18; enterprise accounts still work. A project may run any subset:
 
+### mini-SWE-agent (`mswea`)
+
+`ccb mswea` opens a **viewer pane** and drives the MIT-licensed
+[`mini-swe-agent`](https://github.com/SWE-agent/mini-swe-agent) package headlessly:
+each ask runs one short runner process, writes progress to the pane, then exits.
+There is no mswea-specific server or daemon (the shared askd daemon spawns the
+runner), and nothing is pasted into the pane. A session's
+saved trajectory lives at `~/.ccb/mswea/<session_id>/state.json`, so a
+second ask remembers the first; a new launch starts fresh.
+
+Configuration is **user-level only** — a project is never allowed to choose what
+runs on your host or where your API key is sent:
+
+- `~/.config/ccb/mswea.json` (or `$CCB_MSWEA_CONFIG`, or
+  `$XDG_CONFIG_HOME/ccb/mswea.json`). `<project>/.ccb/mswea.json` is not read.
+- Start from `config/mswea.example.json`. `mini_config` is a list of mini `-c`
+  specs and must set a model; `{session_id}` and `{work_dir}` placeholders are
+  substituted there, which is how a per-session gateway header is supplied.
+- If your gateway rejects requests without a per-session header, copy
+  `config/mswea.example-session-header.json`; it sets
+  `model.model_kwargs.extra_headers.x-opencode-session={session_id}` (the
+  OpenCode Go gateway answers HTTP 400 without it, which without the retry bound
+  would burn minutes) plus a neutral `User-Agent`.
+- The task and settings reach the runner over stdin, never argv.
+- The default environment is Docker: only the work directory is mounted, at
+  `/workspace`, and `/workspace/.ccb` (plus `.ccb_config` when the checkout has
+  one) is masked with a tmpfs. `"environment": "local"` runs on the host and
+  additionally requires `"allow_unsandboxed": true`; without it the ask fails
+  closed.
+- The docker engine is probed before each turn and the same pinned docker
+  executable is used for the probe, the runner and cleanup. `DOCKER_HOST` and
+  `DOCKER_CONTEXT` must come from the ask daemon's own environment; a
+  `command_prefix` wrapper must not change them (CCB cannot enforce that, but
+  the probe and cleanup use the daemon's values).
+- `command_prefix` is an argv list wrapped around the runner, so any secret
+  manager can inject the key. CCB never writes a key to a session file or log.
+
+`ask mswea` requires the unified askd daemon like Hermes and Pi. One-way
+`--notify` and cross-project `--peer` delivery are refused in this version.
+
 ```bash
 ccb codex claude gemini opencode
 ```

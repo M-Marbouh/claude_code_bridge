@@ -2526,8 +2526,10 @@ class AILauncher:
         # supported `-c key=value` overrides.
         cmd_parts = ["codex", "-c", "disable_paste_burst=true"]
         if self.auto:
+            # `trust_level` is deliberately not passed with -c: current Codex CLIs reject
+            # it ("unknown configuration field") and exit at once. Project trust is
+            # written to Codex's config.toml by _ensure_codex_auto_approval instead.
             cmd_parts.extend([
-                "-c", 'trust_level="trusted"',
                 "-c", 'approval_policy="never"',
                 "-c", 'sandbox_mode="danger-full-access"',
             ])

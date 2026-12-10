@@ -675,3 +675,16 @@ def test_a_real_writer_binding_can_claim_and_show_a_role(monkeypatch, tmp_path, 
 
     assert ok, detail
     assert live_roles.roles_for_record(data) == {entry["member_id"]: "lead"}
+
+
+def test_codex_auto_mode_does_not_pass_trust_level_override(monkeypatch, tmp_path):
+    """Codex CLI 0.175+ exits with 'unknown configuration field' on -c trust_level."""
+    ccb = _load_ccb_module()
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".ccb").mkdir()
+    launcher = ccb.AILauncher(providers=["codex"], auto=True)
+    monkeypatch.setattr(launcher, "_ensure_codex_auto_approval", lambda: None)
+    cmd = launcher._build_codex_start_cmd()
+    assert "trust_level" not in cmd
+    assert 'approval_policy="never"' in cmd
+    assert 'sandbox_mode="danger-full-access"' in cmd

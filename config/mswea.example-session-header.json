@@ -14,9 +14,18 @@
     "image": "debian:bookworm-slim",
     "network": "none",
     "memory": "",
-    "cpus": ""
+    "cpus": "",
+    "host": "",
+    "user": "auto",
+    "hardening": true,
+    "pids_limit": 512
   },
   "step_limit": 50,
   "wall_time_s": 1800,
-  "model_retries": 3
+  "model_retries": 3,
+  "workspace": {
+    "mode": "snapshot",
+    "exclude": [],
+    "max_mb": 1024
+  }
 }

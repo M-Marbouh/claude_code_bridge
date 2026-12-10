@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -845,3 +846,139 @@ def test_authentication_error_propagates_so_the_runner_can_fail_loud(tmp_path: P
     payload = _payload(tmp_path)
     with pytest.raises(AuthenticationError):
         run_turn(_mini_with(Raising(outputs=[])), payload)
+
+
+# ---------------------------------------------------------------------------
+# Plan 9.5: the runner re-checks the Docker engine after any command_prefix
+# ---------------------------------------------------------------------------
+
+
+def _fake_engine(tmp_path: Path, body: str):
+    path = tmp_path / "fake-docker"
+    path.write_text("#!/bin/sh\n" + body + "\n", encoding="utf-8")
+    path.chmod(0o755)
+    return path
+
+
+def _safe_env(tmp_path: Path, executable: Path, **extra: str) -> dict[str, str]:
+    """The runner environment; N3 means the executable comes from the payload."""
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
+        "HOME": os.environ.get("HOME", str(tmp_path)),
+    }
+    env.update(extra)
+    return env
+
+
+def _engine_payload(engine: Path, expected: str) -> dict:
+    return {
+        "docker_engine_id": expected,
+        "environment": {"environment_class": "docker", "executable": str(engine)},
+    }
+
+
+def test_runner_accepts_a_matching_engine_id(tmp_path: Path) -> None:
+    from mswea_runner import _verify_docker_engine
+
+    engine = _fake_engine(tmp_path, "printf '%s' 'ENGINE-1'")
+    _verify_docker_engine(
+        _engine_payload(engine, "ENGINE-1"),
+        env=_safe_env(tmp_path, engine),
+        timeout_s=2,
+    )
+
+
+def test_runner_refuses_a_different_engine_id(tmp_path: Path) -> None:
+    from mswea_runner import DockerEngineMismatch, _verify_docker_engine
+
+    engine = _fake_engine(tmp_path, "printf '%s' 'ENGINE-2'")
+    with pytest.raises(DockerEngineMismatch) as excinfo:
+        _verify_docker_engine(
+            _engine_payload(engine, "ENGINE-1"),
+            env=_safe_env(tmp_path, engine),
+            timeout_s=2,
+        )
+    assert str(excinfo.value) == (
+        "mswea refused to start: the Docker engine seen by the runner is not "
+        "the one CCB checked."
+    )
+
+
+def test_runner_refuses_a_wrapper_that_swaps_the_docker_host(tmp_path: Path) -> None:
+    from mswea_runner import DockerEngineMismatch, _verify_docker_engine
+
+    # The wrapper exports a different DOCKER_HOST; the fake docker reports the
+    # id of whatever engine that host names.
+    engine = _fake_engine(
+        tmp_path,
+        'case "$DOCKER_HOST" in *swapped*) printf "%s" "OTHER";; *) printf "%s" "EXPECTED";; esac',
+    )
+    _verify_docker_engine(
+        _engine_payload(engine, "EXPECTED"),
+        env=_safe_env(tmp_path, engine, DOCKER_HOST="unix:///run/user/1000/docker.sock"),
+    )
+    with pytest.raises(DockerEngineMismatch):
+        _verify_docker_engine(
+            _engine_payload(engine, "EXPECTED"),
+            env=_safe_env(tmp_path, engine, DOCKER_HOST="unix:///run/user/1000/swapped.sock"),
+        )
+
+
+def test_runner_engine_check_skips_when_no_id_is_recorded(tmp_path: Path) -> None:
+    from mswea_runner import _verify_docker_engine
+
+    missing = tmp_path / "no-such-docker"
+    _verify_docker_engine({"docker_engine_id": ""}, env=_safe_env(tmp_path, missing))
+
+
+def test_runner_uses_the_payload_executable_not_the_env_var(tmp_path: Path) -> None:
+    from mswea_runner import DockerEngineMismatch, _verify_docker_engine
+
+    good = _fake_engine(tmp_path, "printf '%s' 'EXPECTED'")
+    bad = tmp_path / "bad-docker"
+    bad.write_text("#!/bin/sh\nprintf '%s' 'WRONG'\n", encoding="utf-8")
+    bad.chmod(0o755)
+
+    # Payload executable wins: env var points at the wrong engine.
+    _verify_docker_engine(
+        _engine_payload(good, "EXPECTED"),
+        env=_safe_env(tmp_path, good, MSWEA_DOCKER_EXECUTABLE=str(bad)),
+    )
+    # And the reverse refuses, proving the env var is not consulted.
+    with pytest.raises(DockerEngineMismatch):
+        _verify_docker_engine(
+            _engine_payload(bad, "EXPECTED"),
+            env=_safe_env(
+                tmp_path, bad, MSWEA_DOCKER_EXECUTABLE=str(good)
+            ),
+        )
+
+
+def test_runner_engine_mismatch_class_is_the_fixed_sentence() -> None:
+    parsed = {"exit_status": "DockerEngineMismatch", "error": "mismatch"}
+    assert mswea_comm.classify_result(parsed, exit_code=1) == (
+        "failed",
+        "mswea refused to start: the Docker engine seen by the runner is not "
+        "the one CCB checked.",
+        False,
+    )
+
+
+@pytest.mark.skipif(not MINI_AVAILABLE, reason="mini is needed to reach the post-import check")
+def test_runner_engine_check_runs_after_import_before_the_environment(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from mswea_runner import DockerEngineMismatch, run_turn
+
+    payload = _payload(tmp_path)
+    payload["docker_engine_id"] = "ENGINE-1"
+    seen: list = []
+
+    def fake_verify(intent, **kwargs):
+        seen.append(dict(intent))
+        raise DockerEngineMismatch("checked after import")
+
+    monkeypatch.setattr("mswea_runner._verify_docker_engine", fake_verify)
+    with pytest.raises(DockerEngineMismatch):
+        run_turn(_mini_with(_recording([])), payload)
+    assert seen and seen[0]["docker_engine_id"] == "ENGINE-1"

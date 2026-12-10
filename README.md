@@ -61,18 +61,101 @@ runs on your host or where your API key is sent:
   OpenCode Go gateway answers HTTP 400 without it, which without the retry bound
   would burn minutes) plus a neutral `User-Agent`.
 - The task and settings reach the runner over stdin, never argv.
-- The default environment is Docker: only the work directory is mounted, at
-  `/workspace`, and `/workspace/.ccb` (plus `.ccb_config` when the checkout has
+- The default environment is Docker: only the workspace is mounted, at
+  `/workspace`, and `/workspace/.ccb` (plus `.ccb_config` when the mount has
   one) is masked with a tmpfs. `"environment": "local"` runs on the host and
   additionally requires `"allow_unsandboxed": true`; without it the ask fails
   closed.
-- The docker engine is probed before each turn and the same pinned docker
-  executable is used for the probe, the runner and cleanup. `DOCKER_HOST` and
-  `DOCKER_CONTEXT` must come from the ask daemon's own environment; a
-  `command_prefix` wrapper must not change them (CCB cannot enforce that, but
-  the probe and cleanup use the daemon's values).
+- The default **workspace mode is `snapshot`**: CCB copies the project's
+  committed files (`HEAD`) into `~/.ccb/mswea/<session_id>/ws` and mounts
+  that. An agent cannot read an untracked `.env`/`.mcp.json` or rewrite your
+  checkout. The mounted tree is a FILTERED subset of `HEAD`: withheld
+  filenames and submodule gitlinks are skipped, and nothing from your
+  working tree is included, so a patch applies to `HEAD`.
+  `"workspace": {"mode": "live"}` restores today's read-write checkout mount;
+  `environment: local` forces `live` (and rejects an explicit `snapshot`).
+- Filename screening withholds `.env`/`.env.*` (except `.env.example`,
+  `.env.sample`, `.env.template`), `.mcp.json*`, `*.pem *.key *.p12 *.pfx
+  *.kdbx id_rsa* id_ed25519*`, `auth.json secrets.json .npmrc .netrc .pgpass`,
+  names containing `credentials`, `storage-state*`, `settings.local.json*`,
+  `*.tfvars terraform.tfstate*`, anything under a `.auth` directory, top-level
+  `.ccb`/`.ccb_config`, any `.git`, plus `workspace.exclude` fnmatch globs.
+  This is filename screening only: sensitive content under an ordinary tracked
+  name still reaches the model. Withheld and skipped entries are counted, not
+  listed by content.
+- A snapshot ask writes the cumulative difference between the session
+  workspace and its snapshot base to
+  `~/.ccb/mswea/<session_id>/patch/changes.patch` (0600; never auto-applied),
+  and appends a `[mswea workspace]` trailer to the reply: changed files,
+  additions/deletions, short base commit and patch sha256, execution-surface
+  flags, withheld/omitted counts and the exact review command. The patch and
+  the trailer describe that cumulative difference, so an ask that changes
+  nothing new still repeats the trailer while the workspace differs from the
+  base. Live mode has no baseline and no trailer. Patch capture
+  happens only after container removal was verified. The ask leaves the
+  previous patch in place (and says so in the trailer) when cleanup cannot be
+  verified, when the run is out of time, or when capture fails; a next ask
+  retries the recorded cleanup from the recorded Docker endpoint before
+  running.
+- Staleness: if `HEAD` or the withhold policy moved while the workspace has
+  changes, the ask is refused. It names a patch ONLY when a fresh patch was
+  just captured in that same call; a refusal under an older secret-name policy
+  (or when nothing is capturable) names no patch. Review what you need, then
+  remove the session's `ws` folder to discard. A clean workspace is
+  re-snapshotted, and a clean `HEAD` move keeps the conversation memory.
+- Each snapshot ask records a 0600 `run-intent.json` before spawning. After a
+  crash the next ask refuses while the recorded runner is still alive (checked
+  with its pid and `/proc` start time, so this needs a readable `/proc`) and
+  until it can reach the recorded engine. If it cannot, verify manually that no
+  container with the mswea label runs on the recorded engine, then delete
+  `~/.ccb/mswea/<session_id>/run-intent.json`.
+- Snapshot mode needs a local Docker engine and a project that is the top
+  level of a git repository (sha1 object format). Leftover session directories
+  are not pruned automatically; remove old `~/.ccb/mswea/<session_id>` folders
+  yourself (`workspace.max_mb`, default 1024, caps each snapshot).
+- The docker engine is probed once per ask with
+  `docker info --format '{{.ID}}|{{json .SecurityOptions}}'` in snapshot mode
+  and whenever `docker.user` is `auto`; the engine id is recorded in the
+  payload, the pinned executable is handed to mini, and the runner refuses a
+  different engine after mini has loaded (so a `command_prefix` wrapper or a
+  session dotenv cannot swap the daemon silently). Snapshot mode additionally
+  requires a non-empty engine id and a local unix endpoint. Live mode with an
+  explicit `docker.user` keeps the reachability-only probe. The same pinned
+  docker executable is used for the probe, the runner, cleanup and the
+  runner's re-check.
+- `docker.host` sets a local socket, e.g.
+  `unix:///run/user/1000/docker.sock`; setting it REMOVES an inherited
+  `DOCKER_CONTEXT`, which would otherwise override the host.
+- `docker.user` is `auto` (probe; rootless uses `--user 0:0`), `host`
+  (always `--user uid:gid`) or `root` (always `0:0`). Hardening is on by
+  default (`--cap-drop ALL`, `--security-opt no-new-privileges`,
+  `--pids-limit` 512); `"hardening": false` opts out. Rootless Docker may
+  ignore pids/memory/cpus limits without cgroup v2 controller delegation.
+  Pin the image by digest (`debian:bookworm-slim@sha256:<digest>`) for a
+  stable container.
 - `command_prefix` is an argv list wrapped around the runner, so any secret
   manager can inject the key. CCB never writes a key to a session file or log.
+
+Known limits of the snapshot mode:
+
+- The reply (and therefore the trailer text) is pasted into the pane for every
+  provider; model-authored text is untrusted everywhere, and the
+  `[mswea workspace]` prefix is neutralised only against impersonation, not
+  against deceptive prose.
+- Cleanup matches the per-session label. A container started by an older CCB
+  that carried only the request label is outside that cleanup path.
+- Permanent loss of the original Docker engine (for example its socket is
+  gone) requires the manual `run-intent.json` clear described above.
+- Per-launch session directories under `~/.ccb/mswea/` are not pruned
+  automatically.
+- The bounded shutdown wait of git helper processes can exceed the remaining
+  ask budget by a small fixed margin (each capped git helper allows up to two
+  one-second waits).
+- If saving the runner's identity fails and the worker survives, a cleanup that
+  verifies clean may clear the run record on its own.
+- Recovery cleanup uses fixed per-call timeouts.
+- An explicit `null` for `docker.pids_limit` or `workspace.max_mb` means "use
+  the default".
 
 `ask mswea` requires the unified askd daemon like Hermes and Pi. One-way
 `--notify` and cross-project `--peer` delivery are refused in this version.

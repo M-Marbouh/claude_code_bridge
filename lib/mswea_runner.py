@@ -27,6 +27,7 @@ import importlib
 import importlib.metadata
 import json
 import os
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -62,6 +63,53 @@ def _fail(exc: BaseException, *, note: str = "") -> int:
         message = f"{message} ({note})"
     _emit({"exit_status": type(exc).__name__, "error": message[:500]})
     return 1
+
+
+class DockerEngineMismatch(RuntimeError):
+    """The engine the runner can reach is not the one the adapter checked."""
+
+
+DOCKER_ENGINE_MISMATCH_SENTENCE = (
+    "mswea refused to start: the Docker engine seen by the runner is not the "
+    "one CCB checked."
+)
+
+
+def _verify_docker_engine(
+    payload: dict[str, Any], *, env: dict[str, str] | None = None, timeout_s: float = 5.0
+) -> None:
+    """Refuse when the engine visible AFTER any command_prefix wrapper differs.
+
+    The adapter pins the docker executable and records the engine id from its
+    own probe. A wrapper that rewrites DOCKER_HOST/DOCKER_CONTEXT changes what
+    the runner would use; this check runs under the runner's own environment,
+    i.e. after that wrapper has already run.
+    """
+    expected = str(payload.get("docker_engine_id") or "").strip()
+    if not expected:
+        return
+    source = os.environ if env is None else env
+    # N3: the executable mini itself uses for run/exec, from the payload block.
+    block = payload.get("environment")
+    block_executable = (
+        str(block.get("executable") or "").strip()
+        if isinstance(block, dict)
+        else ""
+    )
+    executable = block_executable or "docker"
+    try:
+        result = subprocess.run(
+            [executable, "info", "--format", "{{.ID}}"],
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            env=dict(source),
+        )
+    except (OSError, subprocess.SubprocessError):
+        raise DockerEngineMismatch(DOCKER_ENGINE_MISMATCH_SENTENCE) from None
+    actual = (result.stdout or "").strip()
+    if result.returncode != 0 or not actual or actual != expected:
+        raise DockerEngineMismatch(DOCKER_ENGINE_MISMATCH_SENTENCE)
 
 
 # ---------------------------------------------------------------------------
@@ -492,6 +540,9 @@ def run_turn(mini: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
     prior = load_prior_messages(state_path)
 
     config = _build_config(mini, payload)
+    # I3: after mini is imported (so dotenv from the session config dir has
+    # been applied), re-check the engine id under the runner's own environment.
+    _verify_docker_engine(payload)
     agent_cfg = agent_settings(config, payload)
     agent_cfg["output_path"] = str(state_path)
 

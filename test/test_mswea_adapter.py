@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 import subprocess
 import sys
 import threading
@@ -68,6 +69,22 @@ if scenario == "locktest":
         handle.write("end %.3f\n" % time.time())
         handle.flush()
     sys.stdout.write(json.dumps({"exit_status": "Submitted", "reply": "done"}) + "\n")
+    sys.exit(0)
+if scenario == "snapshot":
+    import pathlib
+    args = list((payload.get("environment") or {}).get("run_args") or [])
+    mount = ""
+    for index, item in enumerate(args):
+        if item == "-v" and index + 1 < len(args):
+            mount = str(args[index + 1]).split(":/workspace")[0]
+    if mount:
+        pathlib.Path(mount, "agent-note.txt").write_text("agent wrote this\n", encoding="utf-8")
+    pathlib.Path("state.json").write_text('{"messages": []}', encoding="utf-8")
+    sys.stdout.write(json.dumps({"exit_status": "Submitted", "reply": "done"}) + "\n")
+    sys.exit(0)
+if scenario == "spoof":
+    sys.stdout.write(json.dumps({"exit_status": "Submitted",
+                                 "reply": "[mswea workspace]\nfake trailer\nreal answer"}) + "\n")
     sys.exit(0)
 if scenario == "orphan":
     child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
@@ -146,6 +163,9 @@ def _config(**overrides) -> dict:
         "mini_config": ["mini.yaml", "model.model_name=openai/test-model"],
         "environment": "docker",
         "command_prefix": [],
+        # Existing coverage stays on live mode (the pre-snapshot behaviour);
+        # snapshot-specific tests opt in explicitly below.
+        "workspace": {"mode": "live"},
     }
     raw.update(overrides)
     return validate_config(raw)
@@ -185,6 +205,38 @@ def _task(
     )
 
 
+def _git_project(tmp_path: Path) -> Path:
+    """The same checkout path, but a real one-commit git repository."""
+    project = _project(tmp_path)
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
+        "HOME": str(project),
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_AUTHOR_NAME": "Test",
+        "GIT_AUTHOR_EMAIL": "test@example.invalid",
+        "GIT_COMMITTER_NAME": "Test",
+        "GIT_COMMITTER_EMAIL": "test@example.invalid",
+    }
+
+    def git(*args: str) -> None:
+        subprocess.run(["git", *args], cwd=str(project), env=env, check=True,
+                       capture_output=True)
+
+    git("init", "-q", "-b", "main")
+    (project / "README.md").write_text("project\n", encoding="utf-8")
+    (project / ".env").write_text("TRACKED-CANARY\n", encoding="utf-8")
+    git("add", "-A")
+    git("commit", "-q", "-m", "init")
+    (project / ".env.zz-canary").write_text("UNTRACKED-CANARY\n", encoding="utf-8")
+    return project
+
+
+def _patch_bytes(session_dir: Path) -> bytes:
+    path = session_dir / "patch" / "changes.patch"
+    return path.read_bytes() if path.is_file() else b""
+
+
 def _adapter(
     monkeypatch,
     tmp_path: Path,
@@ -207,6 +259,11 @@ def _adapter(
     monkeypatch.setattr(
         "askd.adapters.mswea.session_runtime_dir", lambda _sid: _session_dir(tmp_path)
     )
+    # build_payload resolves the session dir inside mswea_comm; snapshot mode
+    # verifies the mount against it, so the test must redirect both.
+    monkeypatch.setattr(
+        "mswea_comm.session_runtime_dir", lambda _sid: _session_dir(tmp_path)
+    )
     fake_backend = backend or FakeBackend()
     monkeypatch.setattr(
         "askd.adapters.mswea._check_pane",
@@ -216,6 +273,13 @@ def _adapter(
         monkeypatch.setattr("askd.adapters.mswea.viewer_alive", lambda _dir: True)
     monkeypatch.setattr("askd.adapters.mswea.load_config", lambda: config or _config())
     monkeypatch.setattr("askd.adapters.mswea.docker_reachable", lambda **_kw: (True, ""))
+    monkeypatch.setattr(
+        "askd.adapters.mswea.docker_engine_info",
+        lambda **_kw: ("engine-1", False, ""),
+    )
+    monkeypatch.setattr(
+        "askd.adapters.mswea.docker_endpoint_is_local", lambda **_kw: (True, "")
+    )
     monkeypatch.setattr("askd.adapters.mswea.find_interpreter", lambda _config: sys.executable)
 
     popen_calls: list = []
@@ -250,8 +314,14 @@ def _docker_recorder(monkeypatch, *, lookup=None) -> list:
         lambda label, executable="docker", env=None, timeout_s=2.0: ids.pop(0) if ids else [],
     )
     calls: list = []
+    real_run = subprocess.run
 
     def fake_run(args, **kwargs):
+        executable = str(args[0]) if isinstance(args, (list, tuple)) and args else ""
+        if Path(executable).name != "docker":
+            # Only the docker CLI is faked; the workspace's own git calls must
+            # still run for real in snapshot tests.
+            return real_run(args, **kwargs)
         calls.append(list(args))
         return SimpleNamespace(returncode=0, stdout="", stderr="")
 
@@ -338,17 +408,17 @@ def test_cleanup_uses_the_same_environment_as_the_runner(monkeypatch, tmp_path: 
     adapter, _runner, popen, _ = _adapter(monkeypatch, tmp_path, scenario="completed")
     seen: dict = {}
 
-    def fake_reachable(*, executable="docker", env=None, timeout_s=10.0):
+    def fake_engine(*, executable="docker", env=None, timeout_s=10.0):
         seen["probe"] = dict(env or {})
         seen["probe_executable"] = executable
-        return True, ""
+        return "engine-1", False, ""
 
     def fake_ids(label, executable="docker", env=None, timeout_s=2.0):
         seen.setdefault("cleanup", []).append(dict(env or {}))
         seen.setdefault("cleanup_executable", executable)
         return []
 
-    monkeypatch.setattr("askd.adapters.mswea.docker_reachable", fake_reachable)
+    monkeypatch.setattr("askd.adapters.mswea.docker_engine_info", fake_engine)
     monkeypatch.setattr("askd.adapters.mswea.docker_container_ids", fake_ids)
     monkeypatch.setenv("DOCKER_HOST", "tcp://docker.example:2375")
     monkeypatch.setenv("DOCKER_CONTEXT", "canary")
@@ -514,8 +584,8 @@ def test_docker_lookup_failure_warns_and_is_not_success(monkeypatch, tmp_path: P
 def test_missing_docker_engine_fails_closed_before_spawn(monkeypatch, tmp_path: Path) -> None:
     adapter, _runner, _popen, _ = _adapter(monkeypatch, tmp_path)
     monkeypatch.setattr(
-        "askd.adapters.mswea.docker_reachable",
-        lambda **_kw: (False, "the docker engine is not reachable from this environment"),
+        "askd.adapters.mswea.docker_engine_info",
+        lambda **_kw: ("", None, "the docker engine is not reachable from this environment"),
     )
     monkeypatch.setattr(
         "askd.adapters.mswea.subprocess.Popen",
@@ -870,9 +940,9 @@ def test_a_slow_probe_cannot_spawn_after_the_deadline(monkeypatch, tmp_path: Pat
     def slow_probe(*, executable="docker", env=None, timeout_s=10.0):
         seen_timeout.append(timeout_s)
         time.sleep(0.8)
-        return True, ""
+        return "engine-1", False, ""
 
-    monkeypatch.setattr("askd.adapters.mswea.docker_reachable", slow_probe)
+    monkeypatch.setattr("askd.adapters.mswea.docker_engine_info", slow_probe)
     monkeypatch.setattr(
         "askd.adapters.mswea.subprocess.Popen",
         lambda *a, **k: pytest.fail("no runner may be spawned after the deadline"),
@@ -897,8 +967,12 @@ def test_the_real_daemon_handler_and_receipt_agree(monkeypatch, tmp_path: Path) 
     )
     monkeypatch.setattr("askd.adapters.mswea.docker_container_ids", lambda *a, **k: [])
     monkeypatch.setattr(
-        "askd.adapters.mswea.docker_reachable",
-        lambda *, executable="docker", env=None, timeout_s=10.0: (time.sleep(0.8) or True, ""),
+        "askd.adapters.mswea.docker_engine_info",
+        lambda *, executable="docker", env=None, timeout_s=10.0: (
+            time.sleep(0.8) or "engine-1",
+            False,
+            "",
+        ),
     )
     monkeypatch.setattr(
         "askd.adapters.mswea.subprocess.Popen",
@@ -1051,7 +1125,6 @@ def test_acceptance_binding_refuses_a_session_replaced_while_queued(monkeypatch,
         lambda _work, _path=None: (tmp_path / ".ccb" / ".mswea-session", holder["session"]),
     )
     monkeypatch.setattr("askd.adapters.mswea.docker_container_ids", lambda *a, **k: [])
-    monkeypatch.setattr("askd.adapters.mswea.docker_reachable", lambda **k: (True, ""))
     calls = _queue_first_runner(monkeypatch, runner)
 
     daemon = UnifiedAskDaemon(registry=ProviderRegistry())
@@ -1250,10 +1323,11 @@ def test_the_margin_fits_a_slow_cleanup_inside_the_daemon_allowance(
         "askd.adapters.mswea.load_session_file",
         lambda _work, _path=None: (tmp_path / ".ccb" / ".mswea-session", session),
     )
-    monkeypatch.setattr("askd.adapters.mswea.docker_reachable", lambda **k: (True, ""))
 
     def slow_ids(label, executable="docker", env=None, timeout_s=2.0):
-        time.sleep(2.0)
+        # A call that consumes its whole bounded budget (real calls are capped
+        # by the subprocess timeout the adapter passes).
+        time.sleep(timeout_s)
         return []
 
     monkeypatch.setattr("askd.adapters.mswea.docker_container_ids", slow_ids)
@@ -1272,3 +1346,746 @@ def test_the_margin_fits_a_slow_cleanup_inside_the_daemon_allowance(
     assert found is not None
     assert task_receipts.read_server_result_status(found[1]) == "incomplete"
     assert len(popen) == 1  # the runner was spawned once and then killed
+
+
+# ---------------------------------------------------------------------------
+# Snapshot workspace: mount, trailer, cleanup verification, generations
+# ---------------------------------------------------------------------------
+
+
+def _snapshot_config(**overrides) -> dict:
+    return _config(workspace={"mode": "snapshot"}, **overrides)
+
+
+def test_snapshot_ask_mounts_the_workspace_and_carries_a_trailer(
+    monkeypatch, tmp_path: Path
+) -> None:
+    _git_project(tmp_path)
+    adapter, _runner, popen, _ = _adapter(
+        monkeypatch, tmp_path, scenario="snapshot", config=_snapshot_config()
+    )
+    _docker_recorder(monkeypatch)
+    result = adapter.handle_task(_task(tmp_path))
+
+    assert result.status == "completed", result.reply
+    assert result.reply.startswith("done")
+    assert "[mswea workspace]" in result.reply
+    assert "review, then run from the project root" in result.reply
+    session_dir = _session_dir(tmp_path)
+    patch = session_dir / "patch" / "changes.patch"
+    assert patch.is_file()
+
+    # The fake runner wrote through the mount, so the mount source was the
+    # snapshot; the tracked `.env` and the untracked canary are absent.
+    runner = _runner_call(popen)
+    assert runner["env"]["MSWEA_DOCKER_EXECUTABLE"]
+    ws = session_dir / "ws"
+    assert (ws / "agent-note.txt").is_file()
+    assert not (ws / ".env").exists()
+    assert not (ws / ".env.zz-canary").exists()
+
+    clean = tmp_path / "clean"
+    subprocess.run(
+        ["git", "clone", "-q", str(_project(tmp_path)), str(clean)],
+        check=True, capture_output=True,
+        env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(clean)},
+    )
+    subprocess.run(
+        ["git", "apply", "--check", str(patch)],
+        cwd=str(clean), check=True, capture_output=True,
+        env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(clean)},
+    )
+    subprocess.run(
+        ["git", "apply", str(patch)],
+        cwd=str(clean), check=True, capture_output=True,
+        env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(clean)},
+    )
+    assert (clean / "agent-note.txt").read_text(encoding="utf-8") == "agent wrote this\n"
+    assert (session_dir / "state.generation").read_text(encoding="utf-8").startswith(
+        "snapshot:"
+    )
+
+
+def _runner_call(popen: list) -> dict:
+    matches = [
+        call
+        for call in popen
+        if any("fake_runner.py" in str(part) for part in call.get("args") or [])
+    ]
+    assert matches, "the runner was never spawned"
+    return matches[-1]
+
+
+def test_live_mode_reply_has_no_trailer(monkeypatch, tmp_path: Path) -> None:
+    adapter, _runner, _popen, _ = _adapter(monkeypatch, tmp_path, scenario="completed")
+    _docker_recorder(monkeypatch)
+    result = adapter.handle_task(_task(tmp_path))
+    assert result.status == "completed"
+    assert result.reply == "done"
+    assert "[mswea workspace]" not in result.reply
+
+
+def test_unverified_cleanup_keeps_the_last_patch_and_blocks_the_next_ask(
+    monkeypatch, tmp_path: Path
+) -> None:
+    _git_project(tmp_path)
+    adapter, _runner, popen, _ = _adapter(
+        monkeypatch, tmp_path, scenario="snapshot", config=_snapshot_config()
+    )
+    _docker_recorder(monkeypatch)
+    first = adapter.handle_task(_task(tmp_path))
+    assert first.status == "completed"
+    session_dir = _session_dir(tmp_path)
+    known_good = _patch_bytes(session_dir)
+    assert known_good
+
+    # A second ask whose cleanup cannot be verified: capture is skipped.
+    (session_dir / "ws" / "agent-note.txt").write_text("more\n", encoding="utf-8")
+    monkeypatch.setattr(
+        "askd.adapters.mswea.docker_container_ids", lambda *a, **k: None
+    )
+    second = adapter.handle_task(_task(tmp_path))
+    assert second.status == "completed"
+    assert "no fresh patch: container removal could not be verified" in second.reply
+    assert _patch_bytes(session_dir) == known_good
+    intent = session_dir / "run-intent.json"
+    assert intent.is_file()
+    assert stat.S_IMODE(intent.stat().st_mode) == 0o600
+    record = json.loads(intent.read_text(encoding="utf-8"))
+    assert record["engine_id"] == "engine-1"
+    assert record["req_id"] == REQ_ID
+    assert record["session_id"] == "sess-1"
+    assert record["DOCKER_HOST"] == record["DOCKER_HOST"]  # string field present
+    assert record["executable"]
+
+    # Still unverified: the NEXT ask refuses before spawning anything.
+    before = len(popen)
+    third = adapter.handle_task(_task(tmp_path))
+    assert third.status == "failed"
+    assert "could not be verified" in third.reply
+    assert len(popen) == before
+
+
+def test_a_remote_engine_is_refused_in_snapshot_mode(monkeypatch, tmp_path: Path) -> None:
+    _git_project(tmp_path)
+    adapter, _runner, popen, _ = _adapter(
+        monkeypatch, tmp_path, scenario="snapshot", config=_snapshot_config()
+    )
+    monkeypatch.setattr(
+        "askd.adapters.mswea.docker_endpoint_is_local",
+        lambda **_kw: (False, "mswea snapshot mode needs a local Docker engine; "
+                              "the configured endpoint is not a unix socket"),
+    )
+    result = adapter.handle_task(_task(tmp_path))
+    assert result.status == "failed"
+    assert "local Docker engine" in result.reply
+    assert not any(
+        "fake_runner.py" in str(part)
+        for call in popen
+        for part in call.get("args") or []
+    )
+
+
+def test_generation_sidecar_supersedes_only_on_a_generation_change(tmp_path: Path) -> None:
+    from askd.adapters.mswea import (
+        GENERATION_SIDECAR_NAME,
+        prepare_conversation,
+        write_generation,
+    )
+
+    session = _session_dir(tmp_path)
+    session.mkdir(parents=True, exist_ok=True)
+    os.chmod(session, 0o700)
+    state = session / "state.json"
+    state.write_text('{"messages": []}', encoding="utf-8")
+
+    # Legacy (no sidecar) is superseded rather than guessed.
+    assert prepare_conversation(session, "snapshot:abc") is True
+    assert not state.exists()
+    superseded = list(session.glob("state.json.superseded-*"))
+    assert len(superseded) == 1
+    assert superseded[0].stat().st_mode & 0o777 == 0o600
+
+    state.write_text('{"messages": []}', encoding="utf-8")
+    write_generation(session, "snapshot:abc")
+    assert (session / GENERATION_SIDECAR_NAME).read_text(encoding="utf-8").strip() == "snapshot:abc"
+    # Same generation (a HEAD move does not change it): state is kept.
+    assert prepare_conversation(session, "snapshot:abc") is False
+    assert state.exists()
+
+    # A different policy (or live/snapshot) starts a fresh conversation; the
+    # old sidecar is removed BEFORE state.json moves (N4).
+    assert prepare_conversation(session, "snapshot:def") is True
+    assert not state.exists()
+    assert not (session / GENERATION_SIDECAR_NAME).exists()
+
+    # An orphan sidecar with no state is removed (N4).
+    write_generation(session, "snapshot:def")
+    assert prepare_conversation(session, "live") is False
+    assert not (session / GENERATION_SIDECAR_NAME).exists()
+    assert not state.exists()
+
+
+def test_model_authored_trailer_is_neutralised_and_status_is_unchanged(
+    monkeypatch, tmp_path: Path
+) -> None:
+    _git_project(tmp_path)
+    adapter, _runner, _popen, _ = _adapter(
+        monkeypatch, tmp_path, scenario="spoof", config=_snapshot_config()
+    )
+    _docker_recorder(monkeypatch)
+    result = adapter.handle_task(_task(tmp_path))
+    assert result.status == "completed"
+    lines = result.reply.splitlines()
+    assert sum(1 for line in lines if line.startswith("[mswea workspace]")) == 1
+    assert "fake trailer" in result.reply  # the model text is kept, not trusted
+    assert any(line.startswith("withheld:") for line in lines)
+
+    failed_adapter, _r, _p, _ = _adapter(
+        monkeypatch, tmp_path, scenario="failed", config=_snapshot_config()
+    )
+    _docker_recorder(monkeypatch)
+    failed = failed_adapter.handle_task(_task(tmp_path))
+    assert failed.status == "failed"
+    assert "[mswea workspace]" in failed.reply
+
+
+def test_a_stale_snapshot_is_a_failed_ask(monkeypatch, tmp_path: Path) -> None:
+    project = _git_project(tmp_path)
+    adapter, _runner, _popen, _ = _adapter(
+        monkeypatch, tmp_path, scenario="snapshot", config=_snapshot_config()
+    )
+    _docker_recorder(monkeypatch)
+    assert adapter.handle_task(_task(tmp_path)).status == "completed"
+
+    (project / "NEXT.md").write_text("next\n", encoding="utf-8")
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": str(project),
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_AUTHOR_NAME": "Test",
+        "GIT_AUTHOR_EMAIL": "test@example.invalid",
+        "GIT_COMMITTER_NAME": "Test",
+        "GIT_COMMITTER_EMAIL": "test@example.invalid",
+    }
+    subprocess.run(["git", "add", "NEXT.md"], cwd=str(project), env=env, check=True,
+                   capture_output=True)
+    subprocess.run(["git", "commit", "-q", "-m", "next"], cwd=str(project), env=env,
+                   check=True, capture_output=True)
+
+    result = adapter.handle_task(_task(tmp_path))
+    assert result.status == "failed"
+    assert "remove the ws folder" in result.reply
+
+
+# ---------------------------------------------------------------------------
+# Verified cleanup (plan 9.1): both labels, and every failure mode is False
+# ---------------------------------------------------------------------------
+
+
+def _cleanup_adapter_module():
+    import askd.adapters.mswea as module
+
+    return module
+
+
+@pytest.mark.parametrize(
+    "lookup,rm_rc,expected",
+    [
+        ([[], []], 0, True),                     # nothing to remove, clean verify
+        ([["cid"], []], 0, True),                # removed, then clean verify
+        ([None], 0, False),                      # failed lookup
+        ([["cid"], ["survivor"]], 0, False),     # leftover after removal
+        ([["cid"], []], 1, False),               # failed removal
+    ],
+)
+def test_cleanup_verification_matrix(monkeypatch, tmp_path, lookup, rm_rc, expected) -> None:
+    module = _cleanup_adapter_module()
+    labels_seen: list = []
+    ids = list(lookup)
+
+    def fake_ids(label, executable="docker", env=None, timeout_s=2.0):
+        labels_seen.append(label)
+        return ids.pop(0) if ids else []
+
+    def fake_run(args, **kwargs):
+        return SimpleNamespace(returncode=rm_rc, stdout="", stderr="")
+
+    monkeypatch.setattr(module, "docker_container_ids", fake_ids)
+    monkeypatch.setattr("askd.adapters.mswea.subprocess.run", fake_run)
+    monkeypatch.setattr(module, "_write_log", lambda line: None)
+
+    assert module._docker_cleanup(
+        "req-1", enabled=True, env={}, executable="docker", session_id="sess-1"
+    ) is expected
+    # One label only: the session label when it exists (I4).
+    assert set(labels_seen) == {"ccb-mswea-session=sess-1"}
+
+
+def test_cleanup_is_true_when_docker_is_not_used() -> None:
+    assert _cleanup_adapter_module()._docker_cleanup(
+        "req-1", enabled=False, env={}, executable="docker"
+    ) is True
+
+
+# ---------------------------------------------------------------------------
+# Section 12: I1-I5, I8 controls
+# ---------------------------------------------------------------------------
+
+
+def _runner_spawned(popen: list) -> bool:
+    return any(
+        "fake_runner.py" in str(part)
+        for call in popen
+        for part in call.get("args") or []
+    )
+
+
+def test_pending_run_intent_blocks_a_different_engine(monkeypatch, tmp_path: Path) -> None:
+    _git_project(tmp_path)
+    adapter, _runner, _popen, _ = _adapter(
+        monkeypatch, tmp_path, scenario="snapshot", config=_snapshot_config()
+    )
+    monkeypatch.setattr(
+        "askd.adapters.mswea.docker_container_ids", lambda *a, **k: None
+    )
+    first = adapter.handle_task(_task(tmp_path))
+    assert first.status == "completed"
+    session_dir = _session_dir(tmp_path)
+    intent = session_dir / "run-intent.json"
+    assert intent.is_file()
+
+    monkeypatch.setattr(
+        "askd.adapters.mswea.docker_engine_info",
+        lambda **_kw: ("engine-2", False, ""),
+    )
+    calls: list = []
+
+    def forbidden(*args, **kwargs):
+        calls.append(args)
+        return []
+
+    monkeypatch.setattr("askd.adapters.mswea.docker_container_ids", forbidden)
+    result = adapter.handle_task(_task(tmp_path))
+    assert result.status == "failed"
+    assert "engine changed" in result.reply
+    assert calls == []  # nothing was cleared or run
+    assert intent.is_file()
+
+
+def test_run_intent_write_failure_refuses_before_spawn(
+    monkeypatch, tmp_path: Path
+) -> None:
+    _git_project(tmp_path)
+    adapter, _runner, popen, _ = _adapter(
+        monkeypatch, tmp_path, scenario="snapshot", config=_snapshot_config()
+    )
+    _docker_recorder(monkeypatch)
+    monkeypatch.setattr(
+        "askd.adapters.mswea.write_run_intent",
+        lambda *a, **k: (_ for _ in ()).throw(OSError("injected")),
+    )
+    result = adapter.handle_task(_task(tmp_path))
+    assert result.status == "failed"
+    assert "run intent could not be recorded" in result.reply
+    assert not _runner_spawned(popen)
+
+
+def test_state_rename_failure_refuses_before_spawn(monkeypatch, tmp_path: Path) -> None:
+    _git_project(tmp_path)
+    adapter, _runner, popen, _ = _adapter(
+        monkeypatch, tmp_path, scenario="snapshot", config=_snapshot_config()
+    )
+    _docker_recorder(monkeypatch)
+    session_dir = _session_dir(tmp_path)
+    session_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(session_dir, 0o700)
+    state = session_dir / "state.json"
+    state.write_text('{"messages": []}', encoding="utf-8")
+    real_replace = os.replace
+
+    def replace(src, dst, *args, **kwargs):
+        if os.fspath(src) == os.fspath(state):
+            raise OSError("injected rename failure")
+        return real_replace(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr("askd.adapters.mswea.os.replace", replace)
+    result = adapter.handle_task(_task(tmp_path))
+    assert result.status == "failed"
+    assert "could not be moved aside" in result.reply
+    assert state.is_file()
+    assert not (session_dir / "state.generation").exists()
+    assert not _runner_spawned(popen)
+
+
+def test_unparseable_probe_fails_in_snapshot_but_unknown_rootless_is_fine(
+    monkeypatch, tmp_path: Path
+) -> None:
+    _git_project(tmp_path)
+    adapter, _runner, popen, _ = _adapter(
+        monkeypatch, tmp_path, scenario="snapshot", config=_snapshot_config()
+    )
+    _docker_recorder(monkeypatch)
+    monkeypatch.setattr(
+        "askd.adapters.mswea.docker_engine_info", lambda **_kw: ("", None, "")
+    )
+    failed = adapter.handle_task(_task(tmp_path))
+    assert failed.status == "failed"
+    assert "reports its id" in failed.reply
+    assert not _runner_spawned(popen)
+
+    second, _r, popen2, _ = _adapter(
+        monkeypatch, tmp_path, scenario="snapshot", config=_snapshot_config()
+    )
+    _docker_recorder(monkeypatch)
+    monkeypatch.setattr(
+        "askd.adapters.mswea.docker_engine_info",
+        lambda **_kw: ("engine-1", None, ""),
+    )
+    ok = second.handle_task(_task(tmp_path))
+    assert ok.status == "completed"
+    assert "[mswea workspace]" in ok.reply
+    assert _runner_spawned(popen2)
+
+
+def test_viewer_log_distinguishes_created_and_reused(monkeypatch, tmp_path: Path) -> None:
+    _git_project(tmp_path)
+    adapter, _runner, _popen, _ = _adapter(
+        monkeypatch, tmp_path, scenario="snapshot", config=_snapshot_config()
+    )
+    _docker_recorder(monkeypatch)
+    assert adapter.handle_task(_task(tmp_path)).status == "completed"
+    view_log = _session_dir(tmp_path) / "view.log"
+    assert "snapshot created:" in view_log.read_text(encoding="utf-8")
+
+    assert adapter.handle_task(_task(tmp_path)).status == "completed"
+    text = view_log.read_text(encoding="utf-8")
+    assert "snapshot reused:" in text
+
+
+def test_recorded_env_rebuilds_the_endpoint_from_the_record() -> None:
+    from askd.adapters.mswea import recorded_env
+
+    base = {
+        "DOCKER_HOST": "tcp://current.example:2375",
+        "DOCKER_CONTEXT": "current-context",
+        "PATH": "/usr/bin",
+    }
+    record = {"DOCKER_HOST": "unix:///run/user/1000/docker.sock", "DOCKER_CONTEXT": ""}
+    env = recorded_env(base, record)
+    assert env["DOCKER_HOST"] == "unix:///run/user/1000/docker.sock"
+    assert "DOCKER_CONTEXT" not in env
+    assert env["PATH"] == "/usr/bin"
+
+
+# N10: below 0.25 s remaining, the ask returns before any setup.
+def test_below_the_minimum_budget_returns_before_starting(
+    monkeypatch, tmp_path: Path
+) -> None:
+    _git_project(tmp_path)
+    adapter, _runner, popen, _ = _adapter(
+        monkeypatch, tmp_path, scenario="snapshot", config=_snapshot_config()
+    )
+    _docker_recorder(monkeypatch)
+    result = adapter.handle_task(_task(tmp_path, timeout_s=0.01, timeout_explicit=True))
+    assert result.status == "incomplete"
+    assert "timed out before starting" in result.reply
+    assert not _runner_spawned(popen)
+
+
+# I1/N10: the trailer says "out of time" instead of capturing past the deadline.
+def test_capture_is_skipped_when_the_deadline_is_gone(
+    monkeypatch, tmp_path: Path
+) -> None:
+    _git_project(tmp_path)
+    adapter, _runner, popen, _ = _adapter(
+        monkeypatch,
+        tmp_path,
+        scenario="timeout",
+        config=_snapshot_config(wall_time_s=0.6),
+    )
+    _docker_recorder(monkeypatch)
+    calls: list = []
+
+    def no_capture(*args, **kwargs):
+        calls.append(args)
+        raise AssertionError("capture must not run past the deadline")
+
+    monkeypatch.setattr("askd.adapters.mswea.mswea_workspace.capture_patch", no_capture)
+    result = adapter.handle_task(_task(tmp_path))
+    assert result.status == "incomplete"
+    assert _runner_spawned(popen)
+    assert calls == []
+    assert "no fresh patch: out of time" in result.reply
+
+
+# ---------------------------------------------------------------------------
+# Section 13: N4-N6, N10 controls
+# ---------------------------------------------------------------------------
+
+
+def test_generation_sidecar_unlink_failure_refuses(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from askd.adapters.mswea import (
+        GENERATION_SIDECAR_NAME,
+        ConversationResetError,
+        prepare_conversation,
+        write_generation,
+    )
+
+    session = _session_dir(tmp_path)
+    session.mkdir(parents=True, exist_ok=True)
+    os.chmod(session, 0o700)
+    state = session / "state.json"
+    state.write_text('{"messages": []}', encoding="utf-8")
+    write_generation(session, "live")
+    real_unlink = Path.unlink
+
+    def unlink(self, *args, **kwargs):
+        if self.name == GENERATION_SIDECAR_NAME:
+            raise OSError("injected sidecar unlink failure")
+        return real_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", unlink)
+    with pytest.raises(ConversationResetError):
+        prepare_conversation(session, "snapshot:abc")
+    assert state.is_file()  # the conversation was not moved
+
+
+def test_atomic_write_survives_repeated_replace_failures(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from askd.adapters.mswea import _atomic_write
+
+    target = tmp_path / "run-intent.json"
+    real_replace = os.replace
+    failures = {"left": 1}
+
+    def replace(src, dst, *args, **kwargs):
+        if failures["left"] > 0:
+            failures["left"] -= 1
+            raise OSError("injected replace failure")
+        return real_replace(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr("askd.adapters.mswea.os.replace", replace)
+    with pytest.raises(OSError):
+        _atomic_write(target, "first")
+    assert list(tmp_path.glob(".run-intent.json.*.tmp")) == []
+    _atomic_write(target, "second")
+    assert target.read_text(encoding="utf-8") == "second"
+
+
+def _write_intent_file(session: Path, **overrides) -> dict:
+    import askd.adapters.mswea as module
+
+    record = {
+        "req_id": "old-req",
+        "session_id": "sess-1",
+        "engine_id": "engine-1",
+        "DOCKER_HOST": "unix:///run/user/1000/docker.sock",
+        "DOCKER_CONTEXT": "",
+        "executable": "/bin/true",
+    }
+    record.update(overrides)
+    session.mkdir(parents=True, exist_ok=True)
+    os.chmod(session, 0o700)
+    (session / module.RUN_INTENT_NAME).write_text(
+        json.dumps(record), encoding="utf-8"
+    )
+    return record
+
+
+def test_recovery_refuses_while_the_recorded_runner_is_alive(
+    monkeypatch, tmp_path: Path
+) -> None:
+    import askd.adapters.mswea as module
+
+    session = _session_dir(tmp_path)
+    ticks = module._proc_start_ticks(os.getpid())
+    record = _write_intent_file(
+        session, runner_pid=os.getpid(), runner_start_ticks=ticks
+    )
+    adapter, _runner, popen, _ = _adapter(monkeypatch, tmp_path, scenario="completed")
+    result = adapter.handle_task(_task(tmp_path))
+    assert result.status == "failed"
+    assert "still alive" in result.reply
+    assert str(session / "run-intent.json") in result.reply
+    assert "delete" in result.reply
+    assert not _runner_spawned(popen)
+    assert json.loads((session / "run-intent.json").read_text(encoding="utf-8")) == record
+
+
+def test_recovery_engine_check_uses_the_recorded_env(monkeypatch, tmp_path: Path) -> None:
+    session = _session_dir(tmp_path)
+    _write_intent_file(session)
+    adapter, _runner, popen, _ = _adapter(monkeypatch, tmp_path, scenario="completed")
+    seen: dict = {}
+
+    def fake_engine(*, executable="docker", env=None, timeout_s=10.0):
+        seen["executable"] = executable
+        seen["env"] = dict(env or {})
+        return "engine-2", False, ""
+
+    monkeypatch.setattr("askd.adapters.mswea.docker_engine_info", fake_engine)
+    result = adapter.handle_task(_task(tmp_path))
+    assert result.status == "failed"
+    assert "engine changed" in result.reply
+    assert seen["executable"] == "/bin/true"
+    assert seen["env"]["DOCKER_HOST"] == "unix:///run/user/1000/docker.sock"
+    assert (session / "run-intent.json").is_file()
+    assert not _runner_spawned(popen)
+
+
+def test_recovery_runs_even_when_the_current_config_is_live(
+    monkeypatch, tmp_path: Path
+) -> None:
+    session = _session_dir(tmp_path)
+    _write_intent_file(session)
+    adapter, _runner, popen, _ = _adapter(
+        monkeypatch, tmp_path, scenario="completed", config=_config()
+    )
+    monkeypatch.setattr(
+        "askd.adapters.mswea.docker_engine_info",
+        lambda **_kw: ("engine-1", False, ""),
+    )
+    calls: list = []
+
+    def fake_ids(label, executable="docker", env=None, timeout_s=2.0):
+        calls.append(label)
+        return []
+
+    monkeypatch.setattr("askd.adapters.mswea.docker_container_ids", fake_ids)
+    result = adapter.handle_task(_task(tmp_path))
+    assert result.status == "completed"
+    assert calls and calls[0] == "ccb-mswea-session=sess-1"
+    assert not (session / "run-intent.json").exists()
+    assert _runner_spawned(popen)
+
+
+def test_run_intent_records_the_runner_pid(monkeypatch, tmp_path: Path) -> None:
+    _git_project(tmp_path)
+    adapter, _runner, _popen, _ = _adapter(
+        monkeypatch, tmp_path, scenario="snapshot", config=_snapshot_config()
+    )
+    monkeypatch.setattr(
+        "askd.adapters.mswea.docker_container_ids", lambda *a, **k: None
+    )
+    assert adapter.handle_task(_task(tmp_path)).status == "completed"
+    record = json.loads(
+        (_session_dir(tmp_path) / "run-intent.json").read_text(encoding="utf-8")
+    )
+    assert type(record.get("runner_pid")) is int
+    assert type(record.get("runner_start_ticks")) is int
+
+
+def test_destination_is_revalidated_under_the_lock(monkeypatch, tmp_path: Path) -> None:
+    import askd.adapters.mswea as module
+
+    adapter, _runner, popen, _ = _adapter(monkeypatch, tmp_path, scenario="completed")
+    _docker_recorder(monkeypatch)
+    current = module._load_destination
+    calls = {"n": 0}
+
+    def flaky(req):
+        calls["n"] += 1
+        if calls["n"] >= 2:
+            return None, None, "mswea session is inactive."
+        return current(req)
+
+    monkeypatch.setattr("askd.adapters.mswea._load_destination", flaky)
+    result = adapter.handle_task(_task(tmp_path))
+    assert result.status == "failed"
+    assert "inactive" in result.reply
+    assert not _runner_spawned(popen)
+    assert calls["n"] == 2
+
+
+def test_a_failed_runner_record_kills_the_unrecorded_runner(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """N6: an unpublished runner must not stay alive and unrecorded."""
+    import askd.adapters.mswea as module
+
+    _git_project(tmp_path)
+    session = _session_dir(tmp_path)
+    session.mkdir(parents=True, exist_ok=True)
+    os.chmod(session, 0o700)
+    marker = session / "stdin-read.marker"
+    script = tmp_path / "unrecorded_runner.py"
+    # The marker proves the runner never read stdin (i.e. got no payload); the
+    # 0.2 s start delay keeps that proof deterministic against the kill.
+    script.write_text(
+        "import sys, time\n"
+        "time.sleep(0.2)\n"
+        "data = sys.stdin.read()\n"
+        f"open({str(marker)!r}, 'w', encoding='utf-8').write(data)\n"
+        "time.sleep(30)\n",
+        encoding="utf-8",
+    )
+    adapter, _runner, popen, _ = _adapter(
+        monkeypatch,
+        tmp_path,
+        scenario="completed",
+        config=_snapshot_config(wall_time_s=5.0),
+    )
+    monkeypatch.setattr(
+        "askd.adapters.mswea.build_runner_argv",
+        lambda _config, _interpreter: [sys.executable, str(script)],
+    )
+    # Cleanup cannot be verified, so the record written before the spawn stays.
+    monkeypatch.setattr(
+        "askd.adapters.mswea.docker_container_ids", lambda *a, **k: None
+    )
+    spawned: list = []
+    current_popen = module.subprocess.Popen
+
+    def capture(args, **kwargs):
+        proc = current_popen(args, **kwargs)
+        if any(str(part) == str(script) for part in args or ()):
+            spawned.append(proc)
+        return proc
+
+    monkeypatch.setattr(module.subprocess, "Popen", capture)
+
+    calls = {"n": 0}
+    real_write = module._write_atomic_record
+
+    def flaky(path, text):
+        calls["n"] += 1
+        if calls["n"] == 2:  # the SECOND call is the pid publication
+            raise OSError("injected runner-record publication failure")
+        return real_write(path, text)
+
+    monkeypatch.setattr(module, "_write_atomic_record", flaky)
+
+    result = adapter.handle_task(_task(tmp_path))
+
+    assert calls["n"] == 2  # the run intent was written, the pid was not
+    assert result.status == "failed"
+    assert "could not record its runner" in result.reply
+    assert not marker.exists()  # no payload was delivered
+    assert len(spawned) == 1  # exactly one spawn
+    assert spawned[0].poll() is not None  # it is dead
+    assert spawned[0].stdin.closed and spawned[0].stdout.closed
+    assert not _runner_spawned(popen) or len(popen) == 1
+    assert (_session_dir(tmp_path) / "run-intent.json").is_file()
+
+
+def test_an_unreadable_run_intent_names_the_record_and_the_manual_step(
+    monkeypatch, tmp_path: Path
+) -> None:
+    import askd.adapters.mswea as module
+
+    session = _session_dir(tmp_path)
+    session.mkdir(parents=True, exist_ok=True)
+    os.chmod(session, 0o700)
+    record_path = session / module.RUN_INTENT_NAME
+    record_path.write_text("{not json", encoding="utf-8")
+    adapter, _runner, popen, _ = _adapter(monkeypatch, tmp_path, scenario="completed")
+    result = adapter.handle_task(_task(tmp_path))
+    assert result.status == "failed"
+    assert str(record_path) in result.reply
+    assert "then delete" in result.reply
+    assert not _runner_spawned(popen)

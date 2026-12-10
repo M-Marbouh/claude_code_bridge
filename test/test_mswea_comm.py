@@ -21,8 +21,11 @@ from mswea_comm import (
     build_runner_argv,
     classify_result,
     config_path,
+    docker_endpoint_is_local,
+    docker_engine_info,
     docker_run_args,
     find_interpreter,
+    guard_mini_config_paths,
     last_turn_reply,
     load_config,
     parse_result,
@@ -761,3 +764,500 @@ def test_redaction_covers_tokens_headers_and_url_userinfo() -> None:
     assert "user:pass" not in redacted
     assert "deadbeef" not in redacted
     assert "[REDACTED]" in redacted
+
+
+# ---------------------------------------------------------------------------
+# Workspace config, snapshot mount, rootless/hardening and engine probes
+# ---------------------------------------------------------------------------
+
+
+def _owner_session(tmp_path: Path) -> Path:
+    session = tmp_path / "owner" / "session"
+    session.mkdir(parents=True)
+    os.chmod(session, 0o700)
+    return session
+
+
+def test_workspace_defaults_to_snapshot_and_validates() -> None:
+    config = validate_config(_raw())
+    assert config["workspace"] == {"mode": "snapshot", "exclude": [], "max_mb": 1024}
+    live = validate_config(_raw(workspace={"mode": "live", "exclude": ["*.log"], "max_mb": 5}))
+    assert live["workspace"] == {"mode": "live", "exclude": ["*.log"], "max_mb": 5}
+
+
+@pytest.mark.parametrize(
+    "workspace",
+    [
+        {"mode": "archive"},
+        {"mode": "snapshot", "exclude": "*.log"},
+        {"mode": "snapshot", "exclude": [""]},
+        {"mode": "snapshot", "max_mb": 0},
+        {"mode": "snapshot", "max_mb": "big"},
+        {"mode": "snapshot", "unknown": True},
+        "snapshot",
+    ],
+)
+def test_workspace_invalid_values_are_refused(workspace) -> None:
+    with pytest.raises(MsweaConfigError):
+        validate_config(_raw(workspace=workspace))
+
+
+def test_local_environment_forces_live_but_explicit_snapshot_is_refused() -> None:
+    config = validate_config(_raw(environment="local", allow_unsandboxed=True))
+    assert config["workspace"]["mode"] == "live"
+    with pytest.raises(MsweaConfigError, match="cannot be used with environment 'local'"):
+        validate_config(
+            _raw(environment="local", allow_unsandboxed=True, workspace={"mode": "snapshot"})
+        )
+
+
+def test_docker_host_accepts_only_a_unix_socket() -> None:
+    config = validate_config(
+        _raw(docker={"host": "unix:///run/user/1000/docker.sock"})
+    )
+    assert config["docker"]["host"] == "unix:///run/user/1000/docker.sock"
+    for bad in (
+        "tcp://x",
+        "ssh://x",
+        "unix://rel",
+        "unix:///a/../b",
+        "unix:///",
+        "unix://",
+        " unix:///run/docker.sock",
+    ):
+        with pytest.raises(MsweaConfigError, match="docker.host"):
+            validate_config(_raw(docker={"host": bad}))
+
+
+def test_docker_user_hardening_and_pids_defaults_and_bounds() -> None:
+    config = validate_config(_raw())
+    assert config["docker"]["user"] == "auto"
+    assert config["docker"]["hardening"] is True
+    assert config["docker"]["pids_limit"] == 512
+    assert validate_config(_raw(docker={"user": "root", "hardening": False}))["docker"][
+        "user"
+    ] == "root"
+    with pytest.raises(MsweaConfigError, match="docker.user"):
+        validate_config(_raw(docker={"user": "nobody"}))
+    with pytest.raises(MsweaConfigError, match="pids_limit"):
+        validate_config(_raw(docker={"pids_limit": 70000}))
+    with pytest.raises(MsweaConfigError, match="pids_limit"):
+        validate_config(_raw(docker={"pids_limit": 0}))
+
+
+def _mount_source(args: list[str]) -> str:
+    return args[args.index("-v") + 1].split(":/workspace")[0]
+
+
+def test_snapshot_mount_source_is_the_workspace_not_the_project(tmp_path: Path) -> None:
+    project = _work(tmp_path)
+    (project / ".env.zz-canary").write_bytes(b"CANARY")
+    session = _owner_session(tmp_path)
+    ws = session / "ws"
+    ws.mkdir()
+
+    snapshot_args = docker_run_args(
+        validate_config(_raw(workspace={"mode": "snapshot"})),
+        req_id="req-1",
+        work_dir=project,
+        session_dir=session,
+        mount_dir=ws,
+        session_id="sess-1",
+        rootless=True,
+    )
+    live_args = docker_run_args(
+        validate_config(_raw(workspace={"mode": "live"})),
+        req_id="req-1",
+        work_dir=project,
+        session_id="sess-1",
+    )
+
+    # Negative control: the untracked canary is under the live mount source
+    # and NOT under the snapshot mount source.
+    snapshot_source = Path(_mount_source(snapshot_args))
+    live_source = Path(_mount_source(live_args))
+    assert snapshot_source == ws.resolve()
+    assert live_source == project.resolve()
+    canary = project / ".env.zz-canary"
+    assert not canary.is_relative_to(snapshot_source)
+    assert canary.is_relative_to(live_source)
+
+    assert "ccb-mswea=req-1" in snapshot_args
+    assert "ccb-mswea-session=sess-1" in snapshot_args
+    assert "0:0" in snapshot_args  # auto + rootless
+    assert snapshot_args[snapshot_args.index("--tmpfs") + 1] == "/workspace/.ccb"
+    assert snapshot_args.index("--tmpfs") > snapshot_args.index("-v")
+
+
+@pytest.mark.parametrize(
+    "user,rootless,expected",
+    [
+        ("root", False, "0:0"),
+        ("root", None, "0:0"),
+        ("auto", True, "0:0"),
+        ("auto", False, "1234:5678"),
+        ("auto", None, "1234:5678"),
+        ("host", True, "1234:5678"),
+        ("host", None, "1234:5678"),
+    ],
+)
+def test_docker_user_matrix(tmp_path: Path, monkeypatch, user, rootless, expected) -> None:
+    monkeypatch.setattr(mswea_comm.os, "getuid", lambda: 1234, raising=False)
+    monkeypatch.setattr(mswea_comm.os, "getgid", lambda: 5678, raising=False)
+    config = validate_config(_raw(docker={"user": user}))
+    args = docker_run_args(
+        config,
+        req_id="req-1",
+        work_dir=_work(tmp_path),
+        rootless=rootless,
+    )
+    assert args[args.index("--user") + 1] == expected
+
+
+def test_hardening_flags_can_be_disabled(tmp_path: Path) -> None:
+    config = validate_config(_raw(docker={"hardening": True, "pids_limit": 77}))
+    args = docker_run_args(config, req_id="req-1", work_dir=_work(tmp_path))
+    assert args[args.index("--cap-drop") + 1] == "ALL"
+    assert "no-new-privileges" in args
+    assert args[args.index("--pids-limit") + 1] == "77"
+
+    soft = validate_config(_raw(docker={"hardening": False}))
+    soft_args = docker_run_args(soft, req_id="req-1", work_dir=_work(tmp_path))
+    assert "--cap-drop" not in soft_args
+    assert "--security-opt" not in soft_args
+    assert "--pids-limit" not in soft_args
+
+
+def test_a_snapshot_mount_needs_the_session_directory(tmp_path: Path) -> None:
+    config = validate_config(_raw(workspace={"mode": "snapshot"}))
+    with pytest.raises(MsweaConfigError, match="session directory"):
+        docker_run_args(
+            config,
+            req_id="req-1",
+            work_dir=_work(tmp_path),
+            mount_dir=tmp_path / "nope",
+        )
+
+
+def test_runner_env_docker_host_replaces_the_inherited_context(tmp_path: Path) -> None:
+    base = {"DOCKER_HOST": "tcp://old.example:2375", "DOCKER_CONTEXT": "canary"}
+    env = runner_env(
+        base,
+        global_config_dir=tmp_path / "managed",
+        model_retries=2,
+        docker_host="unix:///run/user/1000/docker.sock",
+    )
+    assert env["DOCKER_HOST"] == "unix:///run/user/1000/docker.sock"
+    assert "DOCKER_CONTEXT" not in env
+
+    unchanged = runner_env(base, global_config_dir=tmp_path / "managed", model_retries=2)
+    assert unchanged["DOCKER_HOST"] == "tcp://old.example:2375"
+    assert unchanged["DOCKER_CONTEXT"] == "canary"
+
+
+def _fake_docker(tmp_path: Path, body: str) -> Path:
+    path = tmp_path / "fake-docker"
+    path.write_text("#!/bin/sh\n" + body + "\n", encoding="utf-8")
+    path.chmod(0o755)
+    return path
+
+
+def _safe_env(tmp_path: Path) -> dict[str, str]:
+    """The suite's isolated HOME plus PATH: fake docker must never see the real one."""
+    return {
+        "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
+        "HOME": os.environ.get("HOME", str(tmp_path)),
+    }
+
+
+def test_engine_info_parses_rootless_and_rootful(tmp_path: Path) -> None:
+    rootless = _fake_docker(
+        tmp_path,
+        "printf '%s' 'ENGINE1|[\"name=apparmor,profile=default\",\"name=seccomp,profile=builtin\",\"name=cgroupns\"]'",
+    )
+    engine_id, is_rootless, error = docker_engine_info(
+        executable=str(rootless), env=_safe_env(tmp_path)
+    )
+    assert (engine_id, is_rootless, error) == ("ENGINE1", False, "")
+
+    rootless = _fake_docker(
+        tmp_path,
+        "printf '%s' 'ENGINE2|[\"name=seccomp,profile=builtin\",\"name=rootless\",\"name=cgroupns\"]'",
+    )
+    engine_id, is_rootless, error = docker_engine_info(
+        executable=str(rootless), env=_safe_env(tmp_path)
+    )
+    assert (engine_id, is_rootless, error) == ("ENGINE2", True, "")
+
+
+def test_engine_info_unparseable_is_unknown_not_fatal(tmp_path: Path) -> None:
+    weird = _fake_docker(tmp_path, "printf '%s' 'not the expected format'")
+    assert docker_engine_info(executable=str(weird), env=_safe_env(tmp_path)) == ("", None, "")
+    broken_json = _fake_docker(tmp_path, "printf '%s' 'ENGINE|not-json'")
+    engine_id, is_rootless, error = docker_engine_info(
+        executable=str(broken_json), env=_safe_env(tmp_path)
+    )
+    assert (engine_id, is_rootless, error) == ("ENGINE", None, "")
+
+
+def test_engine_info_failures_are_fixed_sentences(tmp_path: Path) -> None:
+    slow = _fake_docker(tmp_path, "sleep 2")
+    engine_id, is_rootless, error = docker_engine_info(executable=str(slow), timeout_s=0.2)
+    assert (engine_id, is_rootless) == ("", None)
+    assert error == "the docker engine probe timed out"
+
+    failing = _fake_docker(tmp_path, "exit 1")
+    assert docker_engine_info(executable=str(failing))[2] == (
+        "the docker engine is not reachable from this environment"
+    )
+    assert docker_engine_info(executable=str(tmp_path / "missing"))[2] == (
+        "the docker executable was not found"
+    )
+
+
+def test_endpoint_locality_uses_the_configured_host_then_the_context(tmp_path: Path) -> None:
+    assert docker_endpoint_is_local(env={"DOCKER_HOST": "unix:///run/docker.sock"}) == (True, "")
+    local, sentence = docker_endpoint_is_local(env={"DOCKER_HOST": "tcp://docker.example:2375"})
+    assert local is False and "local Docker engine" in sentence
+
+    unix_context = _fake_docker(
+        tmp_path, "printf '%s' 'unix:///run/user/1000/docker.sock'"
+    )
+    assert docker_endpoint_is_local(
+        executable=str(unix_context), env=_safe_env(tmp_path)
+    ) == (True, "")
+
+    remote_context = _fake_docker(tmp_path, "printf '%s' 'tcp://docker.example:2375'")
+    local, sentence = docker_endpoint_is_local(
+        executable=str(remote_context), env=_safe_env(tmp_path)
+    )
+    assert local is False and "current Docker context" in sentence
+
+
+def test_mini_config_guard_rejects_a_dotdot_hop_through_the_snapshot(tmp_path: Path) -> None:
+    session = _owner_session(tmp_path)
+    ws = session / "ws"
+    ws.mkdir()
+    trusted = tmp_path / "trusted.yaml"
+    trusted.write_text("{}", encoding="utf-8")
+    config = validate_config(
+        _raw(mini_config=["mini.yaml", "model.model_name=x", f"{ws}/../trusted.yaml"])
+    )
+    with pytest.raises(MsweaConfigError, match="inside the mounted work directory"):
+        guard_mini_config_paths(
+            config, _work(tmp_path), mount_dir=ws, session_id="sess-1"
+        )
+
+
+def test_mini_config_guard_rejects_a_symlink_hop_through_the_snapshot(tmp_path: Path) -> None:
+    session = _owner_session(tmp_path)
+    ws = session / "ws"
+    ws.mkdir()
+    inside = ws / "inside.yaml"
+    inside.write_text("{}", encoding="utf-8")
+    hop = tmp_path / "hop.yaml"
+    hop.symlink_to(inside)
+    config = validate_config(
+        _raw(mini_config=["mini.yaml", "model.model_name=x", str(hop)])
+    )
+    with pytest.raises(MsweaConfigError, match="inside the mounted work directory"):
+        guard_mini_config_paths(config, _work(tmp_path), mount_dir=ws)
+
+    outside = tmp_path / "outside.yaml"
+    outside.write_text("{}", encoding="utf-8")
+    plain = validate_config(
+        _raw(mini_config=["mini.yaml", "model.model_name=x", str(outside)])
+    )
+    guard_mini_config_paths(plain, _work(tmp_path), mount_dir=ws)  # accepted
+
+
+# ---------------------------------------------------------------------------
+# Section 12: I3/I6/I7 controls
+# ---------------------------------------------------------------------------
+
+
+def test_pinned_docker_executable_reaches_minis_environment(tmp_path: Path) -> None:
+    config = validate_config(_raw())
+    payload = build_payload(
+        config,
+        req_id="req-1",
+        task="t",
+        session_id="sess-1",
+        work_dir=_work(tmp_path),
+        state_path=tmp_path / "state.json",
+        view_log=tmp_path / "view.log",
+        docker_executable="/usr/bin/docker",
+    )
+    assert payload["environment"]["executable"] == "/usr/bin/docker"
+    without = build_payload(
+        config,
+        req_id="req-1",
+        task="t",
+        session_id="sess-1",
+        work_dir=_work(tmp_path),
+        state_path=tmp_path / "state.json",
+        view_log=tmp_path / "view.log",
+    )
+    assert "executable" not in without["environment"]
+
+
+def test_docker_context_takes_precedence_over_docker_host(tmp_path: Path) -> None:
+    # The selected CONTEXT is remote while DOCKER_HOST is unix: context wins.
+    fake = _fake_docker(
+        tmp_path,
+        'if [ "$1" = "context" ]; then printf "%s" "tcp://remote.example:2375"; '
+        'else printf "%s" "unix:///run/docker.sock"; fi',
+    )
+    env = _safe_env(tmp_path)
+    env["DOCKER_CONTEXT"] = "remote"
+    env["DOCKER_HOST"] = "unix:///run/docker.sock"
+    local, sentence = docker_endpoint_is_local(executable=str(fake), env=env)
+    assert local is False
+    assert "selected Docker context" in sentence
+
+    env.pop("DOCKER_CONTEXT")
+    assert docker_endpoint_is_local(executable=str(fake), env=env) == (True, "")
+
+
+def test_rootless_detection_is_an_exact_token(tmp_path: Path) -> None:
+    almost = _fake_docker(
+        tmp_path,
+        "printf '%s' 'ENGINE|[\"name=seccomp,profile=builtin\",\"name=rootlessx\",\"name=cgroupns\"]'",
+    )
+    _, is_rootless, _ = docker_engine_info(
+        executable=str(almost), env=_safe_env(tmp_path)
+    )
+    assert is_rootless is False
+
+    exact = _fake_docker(
+        tmp_path,
+        "printf '%s' 'ENGINE|[\"name=seccomp,profile=builtin\",\"name=rootless\",\"name=cgroupns\"]'",
+    )
+    _, is_rootless, _ = docker_engine_info(
+        executable=str(exact), env=_safe_env(tmp_path)
+    )
+    assert is_rootless is True
+
+
+@pytest.mark.parametrize(
+    "workspace",
+    [
+        {"max_mb": 1.5},
+        {"max_mb": float("inf")},
+        {"max_mb": float("nan")},
+        {"max_mb": 10**100},
+        {"max_mb": True},
+        {"max_mb": "512"},
+        {"max_mb": "²"},
+        {"max_mb": "５"},
+    ],
+)
+def test_workspace_max_mb_is_a_true_integer(workspace) -> None:
+    with pytest.raises(MsweaConfigError, match="max_mb"):
+        validate_config(_raw(workspace=workspace))
+
+
+@pytest.mark.parametrize(
+    "docker",
+    [
+        {"pids_limit": 1.5},
+        {"pids_limit": True},
+        {"pids_limit": float("inf")},
+        {"pids_limit": "512"},
+        {"pids_limit": "²"},
+    ],
+)
+def test_pids_limit_is_a_true_integer(docker) -> None:
+    with pytest.raises(MsweaConfigError, match="pids_limit"):
+        validate_config(_raw(docker=docker))
+
+
+def test_extensionless_spec_through_a_snapshot_symlink_is_refused(
+    tmp_path: Path,
+) -> None:
+    session = _owner_session(tmp_path)
+    ws = session / "ws"
+    ws.mkdir()
+    (ws / "inside.yaml").write_text("{}", encoding="utf-8")
+    spec = tmp_path / "suffixless"  # suffix rule appends .yaml first
+    middle = tmp_path / "middle"
+    middle.symlink_to(ws / "inside.yaml")
+    spec.with_suffix(".yaml").symlink_to(middle)
+    config = validate_config(
+        _raw(mini_config=["mini.yaml", "model.model_name=x", str(spec)])
+    )
+    with pytest.raises(MsweaConfigError, match="inside the mounted work directory"):
+        guard_mini_config_paths(config, _work(tmp_path), mount_dir=ws)
+
+
+def test_a_two_slash_anchor_cannot_escape_the_mount_guard(tmp_path: Path) -> None:
+    """N9: `//x` opens as `/x` on Linux, so the guard must walk that form."""
+    session = _owner_session(tmp_path)
+    ws = session / "ws"
+    ws.mkdir()
+    (ws / "h.yaml").write_text("{}", encoding="utf-8")
+    bare = str(ws).lstrip("/")
+    for spec in (f"//{bare}/h.yaml", f"///{bare}/h.yaml"):
+        config = validate_config(
+            _raw(mini_config=["mini.yaml", "model.model_name=x", spec])
+        )
+        with pytest.raises(MsweaConfigError, match="inside the mounted work directory"):
+            guard_mini_config_paths(config, _work(tmp_path), mount_dir=ws)
+
+
+def test_a_symlink_to_a_two_slash_anchor_is_refused(tmp_path: Path) -> None:
+    session = _owner_session(tmp_path)
+    ws = session / "ws"
+    ws.mkdir()
+    (ws / "h.yaml").write_text("{}", encoding="utf-8")
+    hop = tmp_path / "hop-double.yaml"
+    hop.symlink_to(f"//{str(ws).lstrip('/')}/h.yaml")
+    config = validate_config(
+        _raw(mini_config=["mini.yaml", "model.model_name=x", str(hop)])
+    )
+    with pytest.raises(MsweaConfigError, match="inside the mounted work directory"):
+        guard_mini_config_paths(config, _work(tmp_path), mount_dir=ws)
+
+
+def test_a_two_slash_root_is_normalised_before_the_comparison(tmp_path: Path) -> None:
+    session = _owner_session(tmp_path)
+    ws = session / "ws"
+    ws.mkdir()
+    (ws / "h.yaml").write_text("{}", encoding="utf-8")
+    with pytest.raises(MsweaConfigError, match="inside the mounted work directory"):
+        mswea_comm._resolve_mini_path(
+            str(ws / "h.yaml"), Path(f"//{str(ws).lstrip('/')}")
+        )
+
+
+def test_a_two_slash_spec_outside_the_mount_is_normalised(tmp_path: Path) -> None:
+    config = validate_config(
+        _raw(mini_config=["mini.yaml", "model.model_name=x", "//other/dir/h.yaml"])
+    )
+    payload = build_payload(
+        config,
+        req_id="req-1",
+        task="t",
+        session_id="sess-1",
+        work_dir=_work(tmp_path),
+        state_path=tmp_path / "state.json",
+        view_log=tmp_path / "view.log",
+    )
+    assert payload["mini_config"][-1] == "/other/dir/h.yaml"
+
+
+def test_mini_spec_target_with_dotdot_reentering_ws_is_refused(tmp_path: Path) -> None:
+    session = _owner_session(tmp_path)
+    ws = session / "ws"
+    ws.mkdir()
+    (ws / "inside.yaml").write_text("{}", encoding="utf-8")
+    base = tmp_path / "a"
+    base.mkdir()
+    spec = base / "hop"  # suffix rule appends .yaml first
+    relative = os.path.relpath(ws / "inside.yaml", base)  # contains ".."
+    spec.with_suffix(".yaml").symlink_to(relative)
+    config = validate_config(
+        _raw(mini_config=["mini.yaml", "model.model_name=x", str(spec)])
+    )
+    with pytest.raises(MsweaConfigError, match="inside the mounted work directory"):
+        guard_mini_config_paths(config, _work(tmp_path), mount_dir=ws)

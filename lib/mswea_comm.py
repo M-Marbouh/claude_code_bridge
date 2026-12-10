@@ -23,9 +23,14 @@ import os
 import re
 import shutil
 import subprocess
+from collections import deque
 from collections.abc import Iterable
 from pathlib import Path
+import stat
 from typing import Any
+
+from mswea_workspace import WorkspaceError as _WorkspaceError
+from mswea_workspace import guard_snapshot_mount
 
 SUBMIT_COMMAND = "echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT"
 SUBMIT_SYNTHETIC_REPLY = "<returncode>0</returncode>\n<output>\nTask submitted.\n</output>"
@@ -91,7 +96,17 @@ DEFAULT_CONFIG = {
     "mini_config": [],
     "environment": "docker",
     "allow_unsandboxed": False,
-    "docker": {"image": "debian:bookworm-slim", "network": "", "memory": "", "cpus": ""},
+    "docker": {
+        "image": "debian:bookworm-slim",
+        "network": "",
+        "memory": "",
+        "cpus": "",
+        "host": "",
+        "user": "auto",
+        "hardening": True,
+        "pids_limit": 512,
+    },
+    "workspace": {"mode": "snapshot", "exclude": [], "max_mb": 1024},
     "step_limit": 50,
     "wall_time_s": 1800,
     "model_retries": 3,
@@ -99,7 +114,12 @@ DEFAULT_CONFIG = {
 
 _TOP_LEVEL_KEYS = frozenset(DEFAULT_CONFIG)
 _BUILTIN_CONFIG_NAMES = frozenset({"mini.yaml", "default.yaml", "mini_textbased.yaml"})
-_DOCKER_KEYS = frozenset({"image", "network", "memory", "cpus"})
+_DOCKER_KEYS = frozenset(
+    {"image", "network", "memory", "cpus", "host", "user", "hardening", "pids_limit"}
+)
+_WORKSPACE_KEYS = frozenset({"mode", "exclude", "max_mb"})
+_DOCKER_USERS = frozenset({"auto", "host", "root"})
+_WORKSPACE_MODES = frozenset({"snapshot", "live"})
 _FORBIDDEN_MINI_KEYS = frozenset(
     {"model.model_class", "agent.agent_class", "agent.output_path"}
 )
@@ -164,6 +184,27 @@ def _as_int(value: Any, default: int, *, minimum: int, name: str) -> int:
         raise MsweaConfigError(f"{name} must be an integer") from None
     if parsed < minimum:
         raise MsweaConfigError(f"{name} must be >= {minimum}")
+    return parsed
+
+
+def _as_strict_int(
+    value: Any,
+    default: int,
+    *,
+    minimum: int,
+    maximum: int,
+    name: str,
+) -> int:
+    """A true Python int only: no bools, strings, floats, inf/nan or overflow (N2)."""
+    if value is None:
+        return default
+    if type(value) is not int:
+        raise MsweaConfigError(f"{name} must be an integer")
+    parsed = value
+    if parsed < minimum or parsed > maximum:
+        raise MsweaConfigError(
+            f"{name} must be between {minimum} and {maximum}"
+        )
     return parsed
 
 
@@ -241,7 +282,7 @@ def _validate_mini_config(value: Any) -> list[str]:
     return specs
 
 
-def _validate_docker(value: Any) -> dict[str, str]:
+def _validate_docker(value: Any) -> dict[str, Any]:
     if value is None:
         value = {}
     if not isinstance(value, dict):
@@ -263,7 +304,93 @@ def _validate_docker(value: Any) -> dict[str, str]:
     cpus = str(value.get("cpus") or "").strip()
     if cpus and not _CPUS_RE.match(cpus):
         raise MsweaConfigError("docker.cpus must be a number")
-    return {"image": image, "network": network, "memory": memory, "cpus": cpus}
+    host = _validate_docker_host(value.get("host"))
+    user = str(value.get("user") or DEFAULT_CONFIG["docker"]["user"]).strip().lower()
+    if user not in _DOCKER_USERS:
+        raise MsweaConfigError('docker.user must be "auto", "host" or "root"')
+    hardening = _as_bool(
+        value.get("hardening"),
+        bool(DEFAULT_CONFIG["docker"]["hardening"]),
+        name="docker.hardening",
+    )
+    pids_limit = _as_strict_int(
+        value.get("pids_limit"),
+        int(DEFAULT_CONFIG["docker"]["pids_limit"]),
+        minimum=1,
+        maximum=65535,
+        name="docker.pids_limit",
+    )
+    return {
+        "image": image,
+        "network": network,
+        "memory": memory,
+        "cpus": cpus,
+        "host": host,
+        "user": user,
+        "hardening": hardening,
+        "pids_limit": pids_limit,
+    }
+
+
+def _validate_docker_host(value: Any) -> str:
+    """`""` or a plain `unix:///absolute/path` socket; nothing else."""
+    raw = str(value or "")
+    if any(char.isspace() for char in raw):
+        raise MsweaConfigError("docker.host may not contain whitespace")
+    host = raw.strip()
+    if not host:
+        return ""
+    if not host.startswith("unix:///"):
+        raise MsweaConfigError(
+            "docker.host must be empty or a unix:///absolute/path socket "
+            "(tcp, ssh and relative paths are not supported)"
+        )
+    path = host[len("unix://"):]
+    if not path or path == "/" or not path.startswith("/"):
+        raise MsweaConfigError(
+            "docker.host must name a socket file, for example "
+            "unix:///run/user/1000/docker.sock"
+        )
+    if any(part == ".." for part in path.split("/")) or "\x00" in path or "\n" in path:
+        raise MsweaConfigError("docker.host may not contain '..' or control characters")
+    return host
+
+
+def _validate_workspace(value: Any) -> dict[str, Any]:
+    if value is None:
+        value = {}
+    if not isinstance(value, dict):
+        raise MsweaConfigError("workspace must be an object")
+    unknown = set(value) - _WORKSPACE_KEYS
+    if unknown:
+        raise MsweaConfigError(
+            "unknown workspace key(s): " + ", ".join(sorted(unknown))
+        )
+    mode = str(value.get("mode") or DEFAULT_CONFIG["workspace"]["mode"]).strip().lower()
+    if mode not in _WORKSPACE_MODES:
+        raise MsweaConfigError('workspace.mode must be "snapshot" or "live"')
+    exclude = value.get("exclude")
+    if exclude is None:
+        exclude = []
+    if not isinstance(exclude, list) or any(
+        not isinstance(item, str) or not item.strip() or "\x00" in item
+        for item in exclude
+    ):
+        raise MsweaConfigError(
+            "workspace.exclude must be a list of non-empty fnmatch patterns"
+        )
+    max_mb = _as_strict_int(
+        value.get("max_mb"),
+        int(DEFAULT_CONFIG["workspace"]["max_mb"]),
+        minimum=1,
+        maximum=1_048_576,
+        name="workspace.max_mb",
+    )
+    return {
+        "mode": mode,
+        "exclude": [item.strip() for item in exclude],
+        "max_mb": max_mb,
+    }
 
 
 def validate_config(raw: Any, *, source: str = "") -> dict[str, Any]:
@@ -303,6 +430,20 @@ def validate_config(raw: Any, *, source: str = "") -> dict[str, Any]:
             "environment 'local' requires allow_unsandboxed=true"
         )
 
+    raw_workspace = raw.get("workspace")
+    explicit_mode = (
+        isinstance(raw_workspace, dict)
+        and str(raw_workspace.get("mode") or "").strip() != ""
+    )
+    workspace = _validate_workspace(raw_workspace)
+    if environment == "local" and workspace["mode"] == "snapshot":
+        if explicit_mode:
+            raise MsweaConfigError(
+                "workspace.mode 'snapshot' cannot be used with environment 'local'"
+            )
+        # No sandbox exists locally, so snapshot mode has nothing to protect.
+        workspace["mode"] = "live"
+
     config = {
         "python": python.strip(),
         "command_prefix": list(prefix),
@@ -310,6 +451,7 @@ def validate_config(raw: Any, *, source: str = "") -> dict[str, Any]:
         "environment": environment,
         "allow_unsandboxed": allow_unsandboxed,
         "docker": _validate_docker(raw.get("docker")),
+        "workspace": workspace,
         "step_limit": _as_int(
             raw.get("step_limit"), DEFAULT_CONFIG["step_limit"], minimum=1, name="step_limit"
         ),
@@ -552,35 +694,73 @@ def docker_run_args(
     session_dir: str | Path | None = None,
     uid: int | None = None,
     gid: int | None = None,
+    mount_dir: str | Path | None = None,
+    session_id: str = "",
+    rootless: bool | None = None,
 ) -> list[str]:
-    """The container boundary: work dir only, project .ccb masked, no host secrets.
+    """The container boundary: one mount source, project .ccb masked, no secrets.
 
-    `--tmpfs /workspace/.ccb` is deliberately placed AFTER the bind mount so the
-    agent cannot read or rewrite CCB session files, state, the viewer log or a
-    project-level config that the next ask might execute.
+    Live mode mounts the project directory (today's behaviour). Snapshot mode
+    passes `mount_dir=<session_dir>/ws`; the PROJECT directory still goes
+    through `guard_container_work_dir` first, and the mount itself is accepted
+    only by `guard_snapshot_mount`. `--tmpfs /workspace/.ccb` is deliberately
+    placed AFTER the bind mount so the agent cannot read or rewrite CCB session
+    files, state, the viewer log or a project-level config that the next ask
+    might execute.
+
+    `rootless` comes from the engine probe (plan 9.5): container root maps to
+    the owner under rootless Docker, so `--user 0:0` is used there instead of
+    the image's own USER. `None` means "unknown", which stays rootful.
     """
-    root = guard_container_work_dir(work_dir, session_dir=session_dir)
+    guard_container_work_dir(work_dir, session_dir=session_dir)
+    if mount_dir is None:
+        mount = guard_container_work_dir(work_dir, session_dir=session_dir)
+    else:
+        if session_dir is None:
+            raise MsweaConfigError(
+                "mswea snapshot mode needs the session directory to verify the mount"
+            )
+        try:
+            mount = guard_snapshot_mount(mount_dir, session_dir)
+        except _WorkspaceError as exc:
+            raise MsweaConfigError(str(exc)) from None
     docker = config.get("docker") or {}
     resolved_uid = os.getuid() if uid is None and hasattr(os, "getuid") else (uid if uid is not None else 1000)
     resolved_gid = os.getgid() if gid is None and hasattr(os, "getgid") else (gid if gid is not None else 1000)
-    work = str(root)
-    args = [
-        "--rm",
-        "--label",
-        f"ccb-mswea={req_id}",
-        "--user",
-        f"{resolved_uid}:{resolved_gid}",
-        "-v",
-        f"{work}:/workspace",
-        "-e",
-        "HOME=/tmp",
-        "--tmpfs",
-        "/workspace/.ccb",
-    ]
+    user_mode = str(docker.get("user") or "auto")
+    container_root = user_mode == "root" or (user_mode == "auto" and rootless is True)
+    user_arg = "0:0" if container_root else f"{resolved_uid}:{resolved_gid}"
+    args = ["--rm", "--label", f"ccb-mswea={req_id}"]
+    if session_id:
+        args.extend(["--label", f"ccb-mswea-session={session_id}"])
+    args.extend(
+        [
+            "--user",
+            user_arg,
+            "-v",
+            f"{mount}:/workspace",
+            "-e",
+            "HOME=/tmp",
+            "--tmpfs",
+            "/workspace/.ccb",
+        ]
+    )
     # A legacy project config dir is masked too, but only when the operator's
-    # checkout already has one. Never create it.
-    if (root / ".ccb_config").is_dir():
+    # checkout already has one. Never create it. The mask follows the MOUNT,
+    # because that is what the container can see.
+    if (mount / ".ccb_config").is_dir():
         args.extend(["--tmpfs", "/workspace/.ccb_config"])
+    if docker.get("hardening", True):
+        args.extend(
+            [
+                "--cap-drop",
+                "ALL",
+                "--security-opt",
+                "no-new-privileges",
+                "--pids-limit",
+                str(int(docker.get("pids_limit") or 512)),
+            ]
+        )
     network = str(docker.get("network") or "")
     if network:
         args.extend(["--network", network])
@@ -593,6 +773,14 @@ def docker_run_args(
     return args
 
 
+def mini_config_rule_path(spec: str) -> Path:
+    """mini's OWN suffix rule applied FIRST, before any resolution (I6)."""
+    path = Path(str(spec)).expanduser()
+    if path.suffix != ".yaml":
+        path = path.with_suffix(".yaml")
+    return path
+
+
 def mini_config_final_path(spec: str) -> Path:
     """The FINAL path mini would load for an absolute config spec (K1).
 
@@ -600,13 +788,7 @@ def mini_config_final_path(spec: str) -> Path:
     symlinks; the guard, the payload and the runner must all agree on that
     exact file, not on the spec string.
     """
-    path = Path(str(spec)).expanduser()
-    if path.suffix != ".yaml":
-        path = path.with_suffix(".yaml")
-    try:
-        resolved = path.resolve()
-    except OSError:
-        resolved = path.absolute()
+    resolved = _resolve_mini_path(spec)
     # L1: the runner/mini apply the suffix rule AGAIN to whatever path we hand
     # over. If resolving followed a symlink to a non-.yaml target, mini would
     # rewrite the suffix and open a different file than the one guarded.
@@ -618,26 +800,114 @@ def mini_config_final_path(spec: str) -> Path:
     return resolved
 
 
-def guard_mini_config_paths(
-    config: dict[str, Any], work_dir: str | Path, *, session_id: str = ""
-) -> None:
-    """Refuse an absolute custom config inside the Docker-mounted checkout (J1).
+_MINI_PATH_HOP_LIMIT = 40
+_MINI_PATH_INSIDE = (
+    "mswea refuses a mini_config path inside the mounted work directory"
+)
 
-    The work dir is writable by the container, so a config file there could be
-    rewritten between asks and change the gateway the next ask talks to.
-    Built-in names are package paths and are unaffected. K1: the check runs on
-    the FINAL path mini would open (placeholders expanded, `.yaml` appended,
-    symlinks resolved).
+
+def _single_anchor(path: Path) -> Path:
+    """Collapse a slash-only POSIX anchor to a single `/` (N9).
+
+    `Path("//tmp/x").parts[0]` is `"//"`, so `is_relative_to` silently fails
+    for a path that Linux opens as `/tmp/x`. Every comparison against the
+    mounted dir therefore walks and stores the single-slash form.
+    """
+    parts = path.parts
+    if parts and parts[0] and not parts[0].strip("/"):
+        return Path("/", *parts[1:])
+    return path
+
+
+def _resolve_mini_path(spec: str, root: Path | None = None) -> Path:
+    """mini's suffix rule first, then one component-by-component resolver (N9).
+
+    Every visited prefix is checked against `root` (the mounted directory)
+    BEFORE normalisation; each symlink target is spliced in (absolute or
+    relative, `..` applied against the current resolved prefix as the OS
+    does), with at most `_MINI_PATH_HOP_LIMIT` hops. A path, root or symlink
+    target whose anchor is only slashes (`//x`, `///x`) is walked as `/x` so
+    the guard sees the same file Linux opens.
+    """
+    path = _single_anchor(mini_config_rule_path(spec))
+    if not path.is_absolute():
+        return path.absolute()
+    if root is not None:
+        root = _single_anchor(root)
+    parts = path.parts
+    remaining = deque(parts[1:])
+    resolved = Path(parts[0])
+    hops = 0
+    while remaining:
+        part = remaining.popleft()
+        if part == "..":
+            resolved = resolved.parent
+            continue
+        candidate = resolved / part
+        if root is not None and (candidate == root or candidate.is_relative_to(root)):
+            raise MsweaConfigError(_MINI_PATH_INSIDE)
+        try:
+            st = os.lstat(candidate)
+        except FileNotFoundError:
+            resolved = candidate
+            continue
+        except OSError:
+            raise MsweaConfigError(
+                "mswea could not inspect the mini_config path"
+            ) from None
+        if stat.S_ISLNK(st.st_mode):
+            hops += 1
+            if hops > _MINI_PATH_HOP_LIMIT:
+                raise MsweaConfigError(
+                    "mswea refuses a mini_config path with too many symlink hops"
+                )
+            try:
+                target = _single_anchor(Path(os.readlink(candidate)))
+            except OSError:
+                raise MsweaConfigError(
+                    "mswea could not inspect the mini_config path"
+                ) from None
+            if target.is_absolute():
+                resolved = Path(target.parts[0])
+                remaining.extendleft(reversed(target.parts[1:]))
+            else:
+                remaining.extendleft(reversed(target.parts))
+            continue
+        resolved = candidate
+    if root is not None and (resolved == root or resolved.is_relative_to(root)):
+        raise MsweaConfigError(_MINI_PATH_INSIDE)
+    return _single_anchor(resolved)
+
+
+def guard_mini_config_paths(
+    config: dict[str, Any],
+    work_dir: str | Path,
+    *,
+    session_id: str = "",
+    mount_dir: str | Path | None = None,
+) -> None:
+    """Refuse an absolute custom config inside the Docker-mounted directory (J1).
+
+    The mounted directory is writable by the container, so a config file there
+    could be rewritten between asks and change the gateway the next ask talks
+    to. Built-in names are package paths and are unaffected. K1: the check runs
+    on the FINAL path mini would open (placeholders expanded, `.yaml` appended,
+    symlinks resolved). Plan 9.6: a spec whose lexical or symlink-step path
+    traverses the mounted directory is refused even when the final resolved
+    YAML lies outside it.
     """
     if config.get("environment") != "docker":
         return
-    root = Path(work_dir).expanduser().resolve()
+    root = _single_anchor(
+        Path(mount_dir if mount_dir is not None else work_dir).expanduser().resolve()
+    )
     for raw in config.get("mini_config") or []:
         if "=" in raw:
             continue
         spec = substitute_placeholders(raw, session_id=session_id, work_dir=work_dir)
         if not Path(spec).expanduser().is_absolute():
             continue
+        _resolve_mini_path(spec, root)  # raises on any visited prefix inside root
         resolved = mini_config_final_path(spec)
         if resolved == root or resolved.is_relative_to(root):
             raise MsweaConfigError(
@@ -653,26 +923,42 @@ def build_environment(
     work_dir: str | Path,
     session_dir: str | Path | None = None,
     session_id: str = "",
+    mount_dir: str | Path | None = None,
+    rootless: bool | None = None,
+    docker_executable: str = "",
 ) -> dict[str, Any]:
     """The mini `environment` config the runner merges LAST (it always wins)."""
-    guard_mini_config_paths(config, work_dir, session_id=session_id)
+    guard_mini_config_paths(
+        config, work_dir, session_id=session_id, mount_dir=mount_dir
+    )
     if config.get("environment") == "local":
         if not config.get("allow_unsandboxed"):
             # Unreachable after validate_config, kept as a second fail-closed gate.
             raise MsweaConfigError("environment 'local' requires allow_unsandboxed=true")
         return {"environment_class": "local", "cwd": str(Path(work_dir).expanduser().resolve())}
     docker = config.get("docker") or {}
-    return {
+    environment: dict[str, Any] = {
         "environment_class": "docker",
         "image": str(docker.get("image") or DEFAULT_CONFIG["docker"]["image"]),
         "cwd": "/workspace",
         "run_args": docker_run_args(
-            config, req_id=req_id, work_dir=work_dir, session_dir=session_dir
+            config,
+            req_id=req_id,
+            work_dir=work_dir,
+            session_dir=session_dir,
+            mount_dir=mount_dir,
+            session_id=session_id,
+            rootless=rootless,
         ),
         # mini passes this string to `sleep` (e.g. "600s"); an int fails its pydantic config.
         "container_timeout": f"{int(float(config.get('wall_time_s') or DEFAULT_CONFIG['wall_time_s']))}s",
         "forward_env": [],
     }
+    if docker_executable:
+        # mini 2.4.6 DockerEnvironmentConfig.executable: run/exec use exactly
+        # the binary CCB probed (I3).
+        environment["executable"] = str(docker_executable)
+    return environment
 
 
 def build_payload(
@@ -684,6 +970,11 @@ def build_payload(
     work_dir: str | Path,
     state_path: str | Path,
     view_log: str | Path,
+    mount_dir: str | Path | None = None,
+    rootless: bool | None = None,
+    engine_id: str = "",
+    workspace_mode: str = "",
+    docker_executable: str = "",
 ) -> dict[str, Any]:
     """ONE JSON object for stdin (plan 8.3): task and settings never in argv."""
     specs: list[str] = []
@@ -708,7 +999,12 @@ def build_payload(
             work_dir=work_dir,
             session_dir=session_dir,
             session_id=session_id,
+            mount_dir=mount_dir,
+            rootless=rootless,
+            docker_executable=docker_executable,
         ),
+        "workspace_mode": str(workspace_mode or (config.get("workspace") or {}).get("mode") or "live"),
+        "docker_engine_id": str(engine_id or ""),
         "agent": {
             "step_limit": int(config["step_limit"]),
             "wall_time_s": float(config["wall_time_s"]),
@@ -724,6 +1020,7 @@ def runner_env(
     global_config_dir: str | Path,
     model_retries: int,
     docker_executable: str = "",
+    docker_host: str = "",
 ) -> dict[str, str]:
     """Environment for the runner. It never contains a secret CCB knows about.
 
@@ -740,6 +1037,12 @@ def runner_env(
     env["MSWEA_MODEL_RETRY_STOP_AFTER_ATTEMPT"] = str(int(model_retries))
     if docker_executable:
         env["MSWEA_DOCKER_EXECUTABLE"] = docker_executable
+    if docker_host:
+        # The docker CLI lets DOCKER_CONTEXT override DOCKER_HOST, so a
+        # configured socket MUST drop an inherited context.
+        env["DOCKER_HOST"] = docker_host
+        env.pop("DOCKER_CONTEXT", None)
+        return env
     for name in ("DOCKER_HOST", "DOCKER_CONTEXT"):
         value = (os.environ if base is None else base).get(name)
         if value:
@@ -794,6 +1097,11 @@ def _diagnostic_class(exit_status: str, error: str) -> str:
         return "mini-SWE-agent was rate-limited by the model gateway."
     if name in {"APIConnectionError", "APITimeoutError", "Timeout", "TimeoutError", "ConnectionError"}:
         return "mini-SWE-agent could not reach the model gateway (connection or timeout)."
+    if name == "DockerEngineMismatch":
+        return (
+            "mswea refused to start: the Docker engine seen by the runner is not "
+            "the one CCB checked."
+        )
     if name == "StateUnreadable":
         return "the saved mini-SWE-agent state is unreadable; this turn did not run."
     if name in {"ImportError", "ModuleNotFoundError"}:
@@ -1098,6 +1406,119 @@ class MsweaCommunicator:
         except MsweaConfigError as exc:
             return False, str(exc)
         return True, "mswea viewer process and config OK"
+
+
+def docker_engine_info(
+    *,
+    executable: str = "docker",
+    env: dict[str, str] | None = None,
+    timeout_s: float = 10.0,
+) -> tuple[str, bool | None, str]:
+    """(engine id, rootless, fixed error sentence) from ONE `docker info` (plan 9.5).
+
+    The adapter records the id in the payload so the runner can refuse a
+    different engine after any `command_prefix` wrapper has run. A reachable
+    engine whose output cannot be parsed reports `rootless=None` and an empty
+    error, so the caller proceeds rootful and can name the explicit override.
+    """
+    if not (shutil.which(executable) or Path(executable).is_file()):
+        return "", None, "the docker executable was not found"
+    try:
+        result = subprocess.run(
+            [executable, "info", "--format", "{{.ID}}|{{json .SecurityOptions}}"],
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            env=dict(os.environ if env is None else env),
+        )
+    except subprocess.TimeoutExpired:
+        return "", None, "the docker engine probe timed out"
+    except (OSError, subprocess.SubprocessError):
+        return "", None, "the docker CLI could not be executed"
+    text = (result.stdout or "").strip()
+    if result.returncode != 0 or not text:
+        return "", None, "the docker engine is not reachable from this environment"
+    engine_id, sep, options = text.partition("|")
+    engine_id = engine_id.strip()
+    if not sep:
+        # Reachable but the format was not understood: unknown, never fatal.
+        return "", None, ""
+    rootless: bool | None = None
+    try:
+        parsed = json.loads(options)
+    except ValueError:
+        parsed = None
+    if isinstance(parsed, list):
+        rootless = any(
+            isinstance(item, str)
+            and any(
+                token.strip().casefold() == "name=rootless"
+                for token in item.split(",")
+            )
+            for item in parsed
+        )
+    elif isinstance(parsed, str):
+        rootless = "name=rootless" in {
+            token.strip().casefold() for token in parsed.split(",")
+        }
+    return engine_id, rootless, ""
+
+
+def docker_endpoint_is_local(
+    *,
+    executable: str = "docker",
+    env: dict[str, str] | None = None,
+    timeout_s: float = 10.0,
+) -> tuple[bool, str]:
+    """Whether the effective Docker endpoint is a local unix socket (9.5, I3).
+
+    Precedence is Docker's own: an explicit `DOCKER_CONTEXT` first (inspect
+    that context), then `DOCKER_HOST`, then the current context. Snapshot mode
+    needs a local engine because the workspace exists only on the host.
+    """
+    source = os.environ if env is None else env
+    context = str(source.get("DOCKER_CONTEXT") or "").strip()
+    host = str(source.get("DOCKER_HOST") or "").strip()
+    if not context and host:
+        if host.startswith("unix://"):
+            return True, ""
+        return (
+            False,
+            "mswea snapshot mode needs a local Docker engine; the configured "
+            "endpoint is not a unix socket",
+        )
+    if not (shutil.which(executable) or Path(executable).is_file()):
+        return False, "the docker executable was not found"
+    argv = [executable, "context", "inspect"]
+    if context:
+        argv.append(context)
+    argv.extend(["--format", "{{.Endpoints.docker.Host}}"])
+    try:
+        result = subprocess.run(
+            argv,
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            env=dict(source),
+        )
+    except subprocess.TimeoutExpired:
+        return False, "the docker context probe timed out"
+    except (OSError, subprocess.SubprocessError):
+        return False, "the docker CLI could not be executed"
+    endpoint = (result.stdout or "").strip()
+    if result.returncode == 0 and endpoint.startswith("unix://"):
+        return True, ""
+    if context:
+        return (
+            False,
+            "mswea snapshot mode needs a local Docker engine; the selected "
+            "Docker context does not use a unix socket",
+        )
+    return (
+        False,
+        "mswea snapshot mode needs a local Docker engine; the current Docker "
+        "context does not use a unix socket",
+    )
 
 
 def docker_reachable(

@@ -53,8 +53,14 @@ from completion_hook import (
     notify_completion,
 )
 from mswea_comm import (
+    CONVERSATION_RESET_SENTENCE,
+    GENERATION_SIDECAR_NAME,
+    RUN_INTENT_NAME,
+    RUN_INTENT_READ_ERROR,
+    ConversationResetError,
     MsweaConfigError,
     MsweaStateError,
+    append_view_log,
     build_payload,
     build_runner_argv,
     classify_result,
@@ -67,8 +73,13 @@ from mswea_comm import (
     interpreter_error,
     load_config,
     load_session_file,
+    move_conversation_aside,
     parse_result,
+    _proc_start_ticks,
+    read_run_intent,
     runner_env,
+    runner_lock_status,
+    runner_still_alive,
     sanitize_log_text,
     session_runtime_dir,
     viewer_alive,
@@ -162,19 +173,9 @@ def _check_pane(data: dict[str, Any], work_dir: Path, session_dir: Path) -> tupl
 
 def _append_view_log(path: Path, text: str) -> None:
     """Only runner progress and the adapter's fixed [status] line land here (G7)."""
-    clean = sanitize_log_text(text)
-    if not clean:
-        return
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("a", encoding="utf-8") as handle:
-            handle.write(clean if clean.endswith("\n") else clean + "\n")
-    except OSError:
-        pass
+    append_view_log(path, text)
 
 
-RUN_INTENT_NAME = "run-intent.json"
-GENERATION_SIDECAR_NAME = "state.generation"
 TRAILER_PREFIX = "[mswea workspace]"
 _MAX_TRAILER_NAMES = 12
 _MAX_TRAILER_NAME_CHARS = 120
@@ -191,17 +192,11 @@ _TRAILER_LABELS = (
     "ref",
 )
 
-_ERROR_HISTORY_RESET = (
-    "mswea refused to start: the previous conversation could not be moved "
-    "aside; nothing was run."
-)
+_ERROR_HISTORY_RESET = CONVERSATION_RESET_SENTENCE
 _ERROR_RUN_INTENT_WRITE = (
     "mswea refused to start: the run intent could not be recorded; nothing was run."
 )
-_ERROR_RUN_INTENT_READ = (
-    "mswea refused to start: the previous run intent is unreadable; inspect the "
-    "session directory"
-)
+_ERROR_RUN_INTENT_READ = RUN_INTENT_READ_ERROR
 _ERROR_PREVIOUS_RUN = (
     "mswea refused to start: a previous container removal could not be "
     "verified; nothing was run."
@@ -214,14 +209,6 @@ _ERROR_ENGINE_ID_REQUIRED = (
     "mswea snapshot mode needs a Docker engine that reports its id; the engine "
     "probe did not provide one."
 )
-
-
-class ConversationResetError(ValueError):
-    """The saved conversation could not be moved aside; refuse before spawn."""
-
-
-def _utc_stamp() -> str:
-    return time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
 
 
 def _atomic_write(path: Path, text: str) -> None:
@@ -263,45 +250,6 @@ def write_run_intent(session_dir: Path, record: dict[str, Any]) -> None:
         session_dir / RUN_INTENT_NAME,
         json.dumps(record, sort_keys=True) + "\n",
     )
-
-
-def read_run_intent(session_dir: Path) -> dict[str, Any]:
-    """The recorded intent; raises ValueError when it cannot be trusted."""
-    try:
-        raw = (session_dir / RUN_INTENT_NAME).read_text(encoding="utf-8")
-        data = json.loads(raw)
-    except (OSError, ValueError):
-        raise ValueError(_ERROR_RUN_INTENT_READ) from None
-    if not isinstance(data, dict):
-        raise ValueError(_ERROR_RUN_INTENT_READ)
-    for key in ("req_id", "session_id", "engine_id", "executable"):
-        if not isinstance(data.get(key), str):
-            raise ValueError(_ERROR_RUN_INTENT_READ)
-    for key in ("DOCKER_HOST", "DOCKER_CONTEXT"):
-        if not isinstance(data.get(key), str):
-            raise ValueError(_ERROR_RUN_INTENT_READ)
-    for key in ("runner_pid", "runner_start_ticks"):
-        if key in data and type(data.get(key)) is not int:
-            raise ValueError(_ERROR_RUN_INTENT_READ)
-    return data
-
-
-def _proc_start_ticks(pid: int) -> int | None:
-    try:
-        text = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
-        rest = text[text.rindex(")") + 2:].split()
-        return int(rest[19])  # field 22 (starttime) overall
-    except (OSError, ValueError, IndexError):
-        return None
-
-
-def runner_still_alive(record: dict[str, Any]) -> bool:
-    """Practical liveness: same pid AND same /proc start ticks (N6)."""
-    pid = record.get("runner_pid")
-    ticks = record.get("runner_start_ticks")
-    if type(pid) is not int or pid <= 0 or type(ticks) is not int:
-        return False
-    return _proc_start_ticks(pid) == ticks
 
 
 def _manual_step(record_path: Path) -> str:
@@ -359,36 +307,14 @@ def prepare_conversation(session_dir: Path, generation: str) -> bool:
     orphan sidecar is removed when no state exists. Any failure raises so the
     ask is refused before spawn.
     """
-    state = session_dir / "state.json"
-    sidecar = session_dir / GENERATION_SIDECAR_NAME
-    if not state.exists():
-        if sidecar.exists():
-            try:
-                sidecar.unlink()
-            except OSError:
-                raise ConversationResetError(_ERROR_HISTORY_RESET) from None
-        return False
+    # G4: an ORPHAN sidecar is removed even when its generation matches, just
+    # like HEAD's prepare_conversation did. `move_conversation_aside` owns
+    # that branch; the generation comparison only governs an existing state.
+    if not (session_dir / "state.json").exists():
+        return move_conversation_aside(session_dir)
     if _read_generation(session_dir) == generation:
         return False
-    try:
-        sidecar.unlink()
-    except FileNotFoundError:
-        pass
-    except OSError:
-        raise ConversationResetError(_ERROR_HISTORY_RESET) from None
-    stamp = _utc_stamp()
-    target = session_dir / f"state.json.superseded-{stamp}"
-    counter = 1
-    while target.exists():
-        target = session_dir / f"state.json.superseded-{stamp}-{counter}"
-        counter += 1
-    try:
-        os.replace(state, target)
-    except OSError:
-        raise ConversationResetError(_ERROR_HISTORY_RESET) from None
-    with contextlib.suppress(OSError):
-        os.chmod(target, 0o600)
-    return True
+    return move_conversation_aside(session_dir)
 
 
 def write_generation(session_dir: Path, generation: str) -> None:
@@ -906,6 +832,27 @@ class MsweaAdapter(BaseProviderAdapter):
                 task, session_key,
                 "mswea could not acquire this session's run lock; nothing was run.",
             )
+
+        # G2/H1: a runner that outlived a dead daemon still owns this session.
+        # Do not archive its state or clean up containers underneath it. This
+        # return is BEFORE the main try/finally, so the run.lock must be
+        # released here explicitly (H1) or the next ask times out.
+        lock_status = runner_lock_status(session_dir)
+        if lock_status != "free":
+            _release_session_lock(lock)
+            if lock_status == "held":
+                return self._failed(
+                    task, session_key,
+                    "a previous mswea runner for this session is still running; "
+                    "nothing was changed",
+                )
+            # H2: fail closed when ownership cannot be proven either way.
+            return self._failed(
+                task, session_key,
+                "could not verify that no previous mswea runner is running; "
+                "nothing was changed",
+            )
+
         def _authorise() -> tuple[Any | None, str]:
             """Exact destination + pane + role validation, re-run under the lock (N10).
 

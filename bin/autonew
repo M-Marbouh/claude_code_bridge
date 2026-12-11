@@ -6,11 +6,14 @@ Usage:
     autonew <provider>
 
 Providers:
-    gemini, codex, opencode, claude, pi
+    gemini, codex, opencode, claude, pi, mswea
 
 Pi is gated: it refuses (exit 1, nothing typed) unless the project publishes exactly one live Pi
 session, that pane's identity verifies, and the pane is confirmed idle. A reset that lands on a busy
 Pi would drop the in-flight turn, and one that lands on a draft would concatenate with it.
+
+mswea is headless, so it is not typed into: the one live session's saved conversation is moved
+aside under both session locks, and an ask in progress refuses the reset.
 
 This command directly sends '/new' to the provider's terminal pane
 without any context injection or protocol wrapping.
@@ -40,6 +43,7 @@ PROVIDER_COMMANDS = {
     "opencode": "/new",
     "claude": "/new",
     "pi": "/new",
+    "mswea": "",
 }
 
 
@@ -47,7 +51,7 @@ def _usage() -> None:
     print("Usage: autonew <provider>", file=sys.stderr)
     print("", file=sys.stderr)
     print("Providers:", file=sys.stderr)
-    print("  gemini, codex, opencode, claude, pi", file=sys.stderr)
+    print("  gemini, codex, opencode, claude, pi, mswea", file=sys.stderr)
     print("", file=sys.stderr)
     print("Sends /new to the provider's pane to start a new session.", file=sys.stderr)
 
@@ -75,6 +79,16 @@ def main(argv: list[str]) -> int:
         return EXIT_ERROR
 
     work_dir = Path(os.getcwd())
+
+    if provider == "mswea":
+        from mswea_reset import reset_conversation
+
+        cleared, message = reset_conversation(work_dir)
+        if cleared:
+            print(message)
+            return EXIT_OK
+        print(f"[ERROR] mswea: {message}", file=sys.stderr)
+        return EXIT_ERROR
 
     if provider == "pi":
         # Fail-closed gate: unique live Pi session, verified pane identity, confirmed injectable pane.

@@ -1486,6 +1486,167 @@ def test_a_remote_engine_is_refused_in_snapshot_mode(monkeypatch, tmp_path: Path
     )
 
 
+def test_g4_an_orphan_sidecar_is_removed_even_when_the_generation_matches(
+    tmp_path: Path,
+) -> None:
+    from askd.adapters.mswea import (
+        GENERATION_SIDECAR_NAME,
+        prepare_conversation,
+        write_generation,
+    )
+
+    session = _session_dir(tmp_path)
+    session.mkdir(parents=True, exist_ok=True)
+    os.chmod(session, 0o700)
+    write_generation(session, "live")
+
+    assert prepare_conversation(session, "live") is False
+    assert not (session / GENERATION_SIDECAR_NAME).exists()
+    assert not (session / "state.json").exists()
+
+
+def test_g2_a_surviving_runner_refuses_before_state_or_cleanup(
+    monkeypatch, tmp_path: Path
+) -> None:
+    import fcntl
+
+    adapter, _runner, popen, _ = _adapter(monkeypatch, tmp_path, scenario="completed")
+    session = _session_dir(tmp_path)
+    session.mkdir(parents=True, exist_ok=True)
+    os.chmod(session, 0o700)
+    state = session / "state.json"
+    state.write_text('{"messages": []}', encoding="utf-8")
+    cleanup: list = []
+    prepared: list = []
+    monkeypatch.setattr(
+        "askd.adapters.mswea._docker_cleanup",
+        lambda *_args, **_kwargs: cleanup.append(1) or True,
+    )
+    monkeypatch.setattr(
+        "askd.adapters.mswea.prepare_conversation",
+        lambda *_args, **_kwargs: prepared.append(1) or False,
+    )
+    fd = os.open(session / "runner.lock", os.O_RDWR | os.O_CREAT, 0o600)
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    try:
+        result = adapter.handle_task(_task(tmp_path))
+    finally:
+        os.close(fd)
+
+    assert result.status == "failed"
+    assert "still running" in result.reply
+    assert state.read_text(encoding="utf-8") == '{"messages": []}'
+    assert cleanup == []
+    assert prepared == []
+    assert popen == []
+
+
+def test_h1_a_busy_refusal_releases_the_run_lock(monkeypatch, tmp_path: Path) -> None:
+    import fcntl
+
+    adapter, _runner, _popen, _ = _adapter(monkeypatch, tmp_path, scenario="completed")
+    _docker_recorder(monkeypatch)
+    session = _session_dir(tmp_path)
+    session.mkdir(parents=True, exist_ok=True)
+    os.chmod(session, 0o700)
+    fd = os.open(session / "runner.lock", os.O_RDWR | os.O_CREAT, 0o600)
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    try:
+        first = adapter.handle_task(_task(tmp_path))
+    finally:
+        os.close(fd)
+    assert first.status == "failed"
+    assert "still running" in first.reply
+
+    # The refused ask must not leak run.lock: the next ask runs, no timeout.
+    second = adapter.handle_task(_task(tmp_path))
+    assert second.status == "completed"
+
+
+def test_h1_control_a_leaked_run_lock_times_the_next_ask_out(
+    monkeypatch, tmp_path: Path
+) -> None:
+    import fcntl
+
+    import askd.adapters.mswea as mswea_adapter
+
+    adapter, _runner, _popen, _ = _adapter(monkeypatch, tmp_path, scenario="completed")
+    _docker_recorder(monkeypatch)
+    session = _session_dir(tmp_path)
+    session.mkdir(parents=True, exist_ok=True)
+    os.chmod(session, 0o700)
+
+    acquired: list = []
+    real_acquire = mswea_adapter._acquire_session_lock
+    real_release = mswea_adapter._release_session_lock
+
+    def recording_acquire(*args, **kwargs):
+        fd = real_acquire(*args, **kwargs)
+        acquired.append(fd)
+        return fd
+
+    calls = {"release": 0}
+
+    def skip_first_release(fd):
+        calls["release"] += 1
+        if calls["release"] == 1:
+            return  # simulate H1: the G2 refusal returns without releasing
+        real_release(fd)
+
+    monkeypatch.setattr(mswea_adapter, "_acquire_session_lock", recording_acquire)
+    monkeypatch.setattr(mswea_adapter, "_release_session_lock", skip_first_release)
+
+    fd = os.open(session / "runner.lock", os.O_RDWR | os.O_CREAT, 0o600)
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    try:
+        assert adapter.handle_task(_task(tmp_path)).status == "failed"
+    finally:
+        os.close(fd)
+    second = adapter.handle_task(_task(tmp_path, timeout_s=2, timeout_explicit=True))
+    assert second.status != "completed"
+    assert "timed out" in second.reply
+    for value in acquired:
+        if isinstance(value, int):
+            os.close(value)
+
+
+def test_h2_an_unverifiable_runner_lock_refuses(monkeypatch, tmp_path: Path) -> None:
+    adapter, _runner, popen, _ = _adapter(monkeypatch, tmp_path, scenario="completed")
+    session = _session_dir(tmp_path)
+    session.mkdir(parents=True, exist_ok=True)
+    os.chmod(session, 0o700)
+    state = session / "state.json"
+    state.write_text('{"messages": []}', encoding="utf-8")
+    cleanup: list = []
+    prepared: list = []
+    monkeypatch.setattr(
+        "askd.adapters.mswea._docker_cleanup",
+        lambda *_args, **_kwargs: cleanup.append(1) or True,
+    )
+    monkeypatch.setattr(
+        "askd.adapters.mswea.prepare_conversation",
+        lambda *_args, **_kwargs: prepared.append(1) or False,
+    )
+    monkeypatch.setattr(
+        "askd.adapters.mswea.runner_lock_status", lambda _dir: "unknown"
+    )
+
+    result = adapter.handle_task(_task(tmp_path))
+    assert result.status == "failed"
+    assert "could not verify" in result.reply
+    assert state.read_text(encoding="utf-8") == '{"messages": []}'
+    assert cleanup == []
+    assert prepared == []
+    assert popen == []
+
+
+def test_h2_control_a_free_probe_still_runs_the_ask(monkeypatch, tmp_path: Path) -> None:
+    adapter, _runner, _popen, _ = _adapter(monkeypatch, tmp_path, scenario="completed")
+    _docker_recorder(monkeypatch)
+    monkeypatch.setattr("askd.adapters.mswea.runner_lock_status", lambda _dir: "free")
+    assert adapter.handle_task(_task(tmp_path)).status == "completed"
+
+
 def test_generation_sidecar_supersedes_only_on_a_generation_change(tmp_path: Path) -> None:
     from askd.adapters.mswea import (
         GENERATION_SIDECAR_NAME,

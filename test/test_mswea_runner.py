@@ -7,12 +7,19 @@ import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import ClassVar
 
 import mswea_comm
 import pytest
-from mswea_runner import StateUnreadable, load_prior_messages
+from mswea_comm import runner_lock_held
+from mswea_runner import (
+    StateUnreadable,
+    acquire_runner_lock,
+    load_prior_messages,
+    release_runner_locks,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 LIB = REPO_ROOT / "lib"
@@ -20,6 +27,13 @@ FIXTURES = Path(__file__).parent / "fixtures" / "mswea"
 
 MINI_AVAILABLE = importlib.util.find_spec("minisweagent") is not None
 SUBMIT = mswea_comm.SUBMIT_COMMAND
+
+
+@pytest.fixture(autouse=True)
+def _drop_in_process_runner_locks():
+    """G6: the module holder keeps fds until process exit; tests release them."""
+    yield
+    release_runner_locks()
 
 
 def _payload(tmp_path: Path) -> dict:
@@ -982,3 +996,214 @@ def test_runner_engine_check_runs_after_import_before_the_environment(
     with pytest.raises(DockerEngineMismatch):
         run_turn(_mini_with(_recording([])), payload)
     assert seen and seen[0]["docker_engine_id"] == "ENGINE-1"
+
+
+# ---------------------------------------------------------------------------
+# P2: write fence hook, session marker and first-turn rule text
+# ---------------------------------------------------------------------------
+
+
+def _fence_policy(tmp_path: Path) -> dict:
+    return {
+        "allow": [str(tmp_path)],
+        "deny": [],
+        "deny_names": ["." + "env", "." + "env.*"],
+        "deny_segments": [".git"],
+        "protect_processes": True,
+        "work_dir": str(tmp_path),
+        "home": str(Path.home()),
+        "session_id": "sess-1",
+    }
+
+
+@pytestmark_mini
+def test_a_fenced_command_refusal_does_not_run_and_the_turn_still_submits(
+    tmp_path: Path,
+) -> None:
+    from mswea_runner import run_turn
+
+    payload = _payload(tmp_path)
+    payload["fence"] = _fence_policy(tmp_path)
+    outside = tmp_path.parent / f"{tmp_path.name}-guard-outside.txt"
+    assert not outside.exists()
+    model = _recording(
+        [_call(f"echo x > {outside}", 1), _call("echo ok > inside.txt", 2), _call(SUBMIT, 3)]
+    )
+    out = run_turn(_mini_with(model), payload)
+
+    assert out["exit_status"] == "Submitted"
+    assert not outside.exists(), "a refused command must not run"
+    assert (tmp_path / "inside.txt").exists(), "a legitimate command still runs"
+    transcript = json.dumps(type(model).full)
+    assert "refused by the CCB write fence" in transcript
+    log = Path(payload["view_log"]).read_text(encoding="utf-8")
+    assert "[fence] refused:" in log
+
+
+@pytestmark_mini
+def test_the_fence_adds_the_session_marker_to_the_environment(tmp_path: Path) -> None:
+    from mswea_guard import SESSION_ENV
+    from mswea_runner import _build_config, _import_mini
+
+    payload = _payload(tmp_path)
+    payload["fence"] = _fence_policy(tmp_path)
+    config = _build_config(_import_mini(), payload)
+    assert config["environment"]["env"][SESSION_ENV] == "sess-1"
+
+    plain = _payload(tmp_path)
+    config = _build_config(_import_mini(), plain)
+    assert "env" not in config["environment"]
+
+
+@pytestmark_mini
+def test_the_first_turn_carries_the_fence_rule_only_when_configured(tmp_path: Path) -> None:
+    from mswea_runner import run_turn
+
+    payload = _payload(tmp_path)
+    payload["fence"] = _fence_policy(tmp_path)
+    model = _recording([_call(SUBMIT, 1)])
+    run_turn(_mini_with(model), payload)
+    sent = type(model).full[0]
+    assert any(
+        message.get("role") == "user"
+        and "Write fence (mistake guard)" in str(message.get("content"))
+        for message in sent
+    )
+
+    plain = _payload(tmp_path)
+    plain["state_path"] = str(tmp_path / "plain-state" / "state.json")
+    plain["view_log"] = str(tmp_path / "plain-view.log")
+    model = _recording([_call(SUBMIT, 2)])
+    run_turn(_mini_with(model), plain)
+    sent = type(model).full[0]
+    assert not any(
+        "Write fence (mistake guard)" in str(message.get("content")) for message in sent
+    )
+
+
+# ---------------------------------------------------------------------------
+# G5/G6: optional fcntl, process-lifetime lock, no inheritance
+# ---------------------------------------------------------------------------
+
+
+@pytestmark_mini
+def test_g5_run_turn_runs_without_fcntl(tmp_path: Path, monkeypatch) -> None:
+    from mswea_runner import run_turn
+
+    payload = _payload(tmp_path)
+    monkeypatch.setitem(sys.modules, "fcntl", None)
+    model = _recording([_call(SUBMIT, 1)])
+    out = run_turn(_mini_with(model), payload)
+    assert out["exit_status"] == "Submitted"
+    assert not (Path(payload["state_path"]).parent / "runner.lock").exists()
+
+
+@pytestmark_mini
+def test_g6_the_runner_lock_outlives_run_turn_in_process(tmp_path: Path) -> None:
+    from mswea_runner import run_turn
+
+    payload = _payload(tmp_path)
+    model = _recording([_call(SUBMIT, 1)])
+    run_turn(_mini_with(model), payload)
+    session = Path(payload["state_path"]).parent
+    # The holder stays open after run_turn returns (the final JSON line comes
+    # later); a fresh open in the SAME process cannot take it.
+    assert runner_lock_held(session) is True
+    release_runner_locks()
+    assert runner_lock_held(session) is False
+
+
+RUNNER_SCRIPT = r"""
+import json, sys
+sys.path.insert(0, sys.argv[1])
+from mswea_runner import _import_mini, run_turn
+from minisweagent.models.test_models import (
+    DeterministicToolcallModel,
+    make_toolcall_output,
+)
+
+payload = json.loads(open(sys.argv[2], encoding="utf-8").read())
+child_pid_file = sys.argv[3]
+
+
+def call(command, index):
+    tool_calls = [
+        {
+            "id": f"call_{index}",
+            "type": "function",
+            "function": {"name": "bash", "arguments": json.dumps({"command": command})},
+        }
+    ]
+    return make_toolcall_output(
+        f"step {index}", tool_calls, [{"command": command, "tool_call_id": f"call_{index}"}]
+    )
+
+
+outputs = [
+    call(
+        f"nohup sleep 30 >/dev/null 2>&1 & echo $! > {child_pid_file}; "
+        "sleep 2; echo started",
+        1,
+    ),
+    call("echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT", 2),
+]
+mini = _import_mini()
+model = DeterministicToolcallModel(outputs=outputs)
+mini["get_model"] = lambda config: model
+run_turn(mini, payload)
+"""
+
+
+@pytestmark_mini
+def test_g6_a_real_runner_holds_the_lock_and_a_child_does_not_inherit_it(
+    tmp_path: Path,
+) -> None:
+    payload = _payload(tmp_path)
+    payload["environment"] = {"environment_class": "local", "cwd": str(tmp_path)}
+    payload_file = tmp_path / "payload.json"
+    payload_file.write_text(json.dumps(payload), encoding="utf-8")
+    script = tmp_path / "runner_stub.py"
+    script.write_text(RUNNER_SCRIPT, encoding="utf-8")
+    child_file = tmp_path / "child.pid"
+    session = Path(payload["state_path"]).parent
+
+    proc = subprocess.Popen(
+        [sys.executable, str(script), str(LIB), str(payload_file), str(child_file)],
+        cwd=str(tmp_path),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    child_pid = 0
+    try:
+        deadline = time.time() + 20
+        held = False
+        while time.time() < deadline:
+            if runner_lock_held(session):
+                held = True
+                break
+            if proc.poll() is not None:
+                break
+            time.sleep(0.02)
+        assert held, proc.communicate(timeout=10)
+
+        proc.wait(timeout=30)
+        assert proc.returncode == 0
+        # The runner exited; the backgrounded child is still alive and did not
+        # inherit the lock fd, so the lock is free.
+        assert runner_lock_held(session) is False
+        fd = acquire_runner_lock(session)
+        assert isinstance(fd, int)
+        os.close(fd)
+
+        child_pid = int(child_file.read_text(encoding="utf-8").strip())
+        os.kill(child_pid, 0)  # still running
+    finally:
+        if child_pid:
+            try:
+                os.kill(child_pid, 9)
+            except OSError:
+                pass
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=10)

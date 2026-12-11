@@ -18,15 +18,18 @@ The project-level `<project>/.ccb/mswea.json` is deliberately NOT read.
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
 import shutil
+import stat
 import subprocess
+import sys
+import time
 from collections import deque
 from collections.abc import Iterable
 from pathlib import Path
-import stat
 from typing import Any
 
 from mswea_workspace import WorkspaceError as _WorkspaceError
@@ -107,6 +110,7 @@ DEFAULT_CONFIG = {
         "pids_limit": 512,
     },
     "workspace": {"mode": "snapshot", "exclude": [], "max_mb": 1024},
+    "write_fence": None,
     "step_limit": 50,
     "wall_time_s": 1800,
     "model_retries": 3,
@@ -118,6 +122,11 @@ _DOCKER_KEYS = frozenset(
     {"image", "network", "memory", "cpus", "host", "user", "hardening", "pids_limit"}
 )
 _WORKSPACE_KEYS = frozenset({"mode", "exclude", "max_mb"})
+_WRITE_FENCE_KEYS = frozenset(
+    {"allow", "deny", "deny_names", "deny_segments", "protect_processes"}
+)
+_DEFAULT_DENY_NAMES = (".env", ".env.*")
+_DEFAULT_DENY_SEGMENTS = (".git",)
 _DOCKER_USERS = frozenset({"auto", "host", "root"})
 _WORKSPACE_MODES = frozenset({"snapshot", "live"})
 _FORBIDDEN_MINI_KEYS = frozenset(
@@ -157,6 +166,158 @@ def sanitize_log_text(text: Any) -> str:
     raw = _ANSI_OTHER_RE.sub("", raw)
     raw = _CONTROL_RE.sub("", raw)
     return raw
+
+
+def append_view_log(path: str | Path, text: str) -> None:
+    """Append one sanitised line to a session view log (best effort)."""
+    clean = sanitize_log_text(text)
+    if not clean:
+        return
+    target = Path(path)
+    with contextlib.suppress(OSError):
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with target.open("a", encoding="utf-8") as handle:
+            handle.write(clean if clean.endswith("\n") else clean + "\n")
+
+
+# ---------------------------------------------------------------------------
+# Conversation history (shared by the adapter and `autonew mswea`)
+# ---------------------------------------------------------------------------
+
+GENERATION_SIDECAR_NAME = "state.generation"
+RUN_INTENT_NAME = "run-intent.json"
+RUNNER_LOCK_NAME = "runner.lock"
+CONVERSATION_RESET_SENTENCE = (
+    "mswea refused to start: the previous conversation could not be moved "
+    "aside; nothing was run."
+)
+RUN_INTENT_READ_ERROR = (
+    "mswea refused to start: the previous run intent is unreadable; inspect the "
+    "session directory"
+)
+
+
+class ConversationResetError(ValueError):
+    """The saved conversation could not be moved aside; refuse before spawn."""
+
+
+def utc_stamp() -> str:
+    return time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+
+
+def move_conversation_aside(session_dir: Path) -> bool:
+    """Clear the saved conversation, keeping it as `state.json.superseded-*`.
+
+    The generation sidecar is removed BEFORE `state.json` moves, so a crash
+    cannot leave a sidecar claiming a conversation that was not reset. With no
+    saved state an orphan sidecar is removed and nothing else happens. Any
+    failure raises `ConversationResetError`.
+    """
+    state = session_dir / "state.json"
+    sidecar = session_dir / GENERATION_SIDECAR_NAME
+    if not state.exists():
+        if sidecar.exists():
+            try:
+                sidecar.unlink()
+            except OSError:
+                raise ConversationResetError(CONVERSATION_RESET_SENTENCE) from None
+        return False
+    try:
+        sidecar.unlink()
+    except FileNotFoundError:
+        pass
+    except OSError:
+        raise ConversationResetError(CONVERSATION_RESET_SENTENCE) from None
+    stamp = utc_stamp()
+    target = session_dir / f"state.json.superseded-{stamp}"
+    counter = 1
+    while target.exists():
+        target = session_dir / f"state.json.superseded-{stamp}-{counter}"
+        counter += 1
+    try:
+        os.replace(state, target)
+    except OSError:
+        raise ConversationResetError(CONVERSATION_RESET_SENTENCE) from None
+    with contextlib.suppress(OSError):
+        os.chmod(target, 0o600)
+    return True
+
+
+def runner_lock_status(session_dir: Path) -> str:
+    """Probe `<session_dir>/runner.lock`: "free", "held" or "unknown" (G2/H2).
+
+    A platform without `fcntl` has no runner lock at all, so it is "free".
+    Any open/flock failure other than "would block" is "unknown": the caller
+    must NOT read it as proof that no runner is alive.
+    """
+    try:
+        import fcntl
+    except ImportError:  # pragma: no cover - Windows
+        return "free"
+    path = session_dir / RUNNER_LOCK_NAME
+    try:
+        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    except OSError:
+        return "unknown"
+    try:
+        with contextlib.suppress(OSError):
+            os.fchmod(fd, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return "held"
+        except OSError:
+            return "unknown"
+        with contextlib.suppress(OSError):
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        return "free"
+    finally:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+
+
+def runner_lock_held(session_dir: Path) -> bool:
+    """True when a runner lock is held OR cannot be ruled out (H2)."""
+    return runner_lock_status(session_dir) != "free"
+
+
+def _proc_start_ticks(pid: int) -> int | None:
+    try:
+        text = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+        rest = text[text.rindex(")") + 2:].split()
+        return int(rest[19])  # field 22 (starttime) overall
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def read_run_intent(session_dir: Path) -> dict[str, Any]:
+    """The recorded intent; raises ValueError when it cannot be trusted."""
+    try:
+        raw = (session_dir / RUN_INTENT_NAME).read_text(encoding="utf-8")
+        data = json.loads(raw)
+    except (OSError, ValueError):
+        raise ValueError(RUN_INTENT_READ_ERROR) from None
+    if not isinstance(data, dict):
+        raise ValueError(RUN_INTENT_READ_ERROR)
+    for key in ("req_id", "session_id", "engine_id", "executable"):
+        if not isinstance(data.get(key), str):
+            raise ValueError(RUN_INTENT_READ_ERROR)
+    for key in ("DOCKER_HOST", "DOCKER_CONTEXT"):
+        if not isinstance(data.get(key), str):
+            raise ValueError(RUN_INTENT_READ_ERROR)
+    for key in ("runner_pid", "runner_start_ticks"):
+        if key in data and type(data.get(key)) is not int:
+            raise ValueError(RUN_INTENT_READ_ERROR)
+    return data
+
+
+def runner_still_alive(record: dict[str, Any]) -> bool:
+    """Practical liveness: same pid AND same /proc start ticks (N6)."""
+    pid = record.get("runner_pid")
+    ticks = record.get("runner_start_ticks")
+    if type(pid) is not int or pid <= 0 or type(ticks) is not int:
+        return False
+    return _proc_start_ticks(pid) == ticks
 
 
 # ---------------------------------------------------------------------------
@@ -393,6 +554,78 @@ def _validate_workspace(value: Any) -> dict[str, Any]:
     }
 
 
+def _validate_write_fence(value: Any, environment: str) -> dict[str, Any] | None:
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        raise MsweaConfigError("write_fence must be an object")
+    unknown = set(value) - _WRITE_FENCE_KEYS
+    if unknown:
+        raise MsweaConfigError(
+            "unknown write_fence key(s): " + ", ".join(sorted(unknown))
+        )
+    if environment == "docker":
+        raise MsweaConfigError(
+            "write_fence cannot be used with environment 'docker': host paths have "
+            "no meaning inside the container"
+        )
+    if not sys.platform.startswith("linux"):
+        raise MsweaConfigError(
+            "write_fence needs Linux: the kill rule reads /proc to prove process ownership"
+        )
+
+    def _patterns(name: str) -> list[str]:
+        raw = value.get(name)
+        if raw is None:
+            return []
+        if not isinstance(raw, list) or any(
+            not isinstance(item, str)
+            or not item.strip()
+            or "\x00" in item
+            or "\n" in item
+            for item in raw
+        ):
+            raise MsweaConfigError(
+                f"write_fence.{name} must be a list of non-empty path patterns"
+            )
+        return [item.strip() for item in raw]
+
+    allow = _patterns("allow")
+    if not allow:
+        raise MsweaConfigError("write_fence.allow must name at least one write root")
+    deny = _patterns("deny")
+    for name, patterns in (("allow", allow), ("deny", deny)):
+        for pattern in patterns:
+            if not (
+                pattern.startswith("/")
+                or pattern.startswith("~")
+                or pattern.startswith("$HOME/")
+                or pattern.startswith("${HOME}/")
+            ):
+                raise MsweaConfigError(
+                    f"write_fence.{name} entries must be absolute or start with ~: {pattern!r}"
+                )
+    deny_names = _patterns("deny_names")
+    deny_segments = _patterns("deny_segments")
+    for name, patterns in (("deny_names", deny_names), ("deny_segments", deny_segments)):
+        for pattern in patterns:
+            if "/" in pattern or "\x00" in pattern:
+                raise MsweaConfigError(
+                    f"write_fence.{name} entries are single names/globs, not paths: {pattern!r}"
+                )
+    return {
+        "allow": allow,
+        "deny": deny,
+        "deny_names": list(deny_names or _DEFAULT_DENY_NAMES),
+        "deny_segments": list(deny_segments or _DEFAULT_DENY_SEGMENTS),
+        "protect_processes": _as_bool(
+            value.get("protect_processes"),
+            True,
+            name="write_fence.protect_processes",
+        ),
+    }
+
+
 def validate_config(raw: Any, *, source: str = "") -> dict[str, Any]:
     """Validate one parsed config object and fill defaults.
 
@@ -452,6 +685,7 @@ def validate_config(raw: Any, *, source: str = "") -> dict[str, Any]:
         "allow_unsandboxed": allow_unsandboxed,
         "docker": _validate_docker(raw.get("docker")),
         "workspace": workspace,
+        "write_fence": _validate_write_fence(raw.get("write_fence"), environment),
         "step_limit": _as_int(
             raw.get("step_limit"), DEFAULT_CONFIG["step_limit"], minimum=1, name="step_limit"
         ),
@@ -986,7 +1220,7 @@ def build_payload(
             spec = str(mini_config_final_path(spec))
         specs.append(spec)
     session_dir = session_runtime_dir(session_id)
-    return {
+    payload = {
         "task": task,
         "session_id": session_id,
         "state_path": str(state_path),
@@ -1012,6 +1246,14 @@ def build_payload(
         "model_retries": int(config["model_retries"]),
         "supported_mini_version": MINI_SUPPORTED_MAJOR_MINOR,
     }
+    fence = config.get("write_fence")
+    if fence:
+        from mswea_guard import build_policy
+
+        # Absent key: no payload entry at all, so a config without a fence is
+        # byte-identical to before this feature.
+        payload["fence"] = build_policy(fence, work_dir, session_id)
+    return payload
 
 
 def runner_env(

@@ -845,6 +845,84 @@ def test_docker_user_hardening_and_pids_defaults_and_bounds() -> None:
         validate_config(_raw(docker={"pids_limit": 0}))
 
 
+def test_write_fence_defaults_are_filled_and_allow_is_required() -> None:
+    config = validate_config(
+        _raw(
+            environment="local",
+            allow_unsandboxed=True,
+            write_fence={"allow": ["~/dev/wt-*"], "deny": ["~/.config"]},
+        )
+    )
+    assert config["write_fence"] == {
+        "allow": ["~/dev/wt-*"],
+        "deny": ["~/.config"],
+        "deny_names": [".env", ".env.*"],
+        "deny_segments": [".git"],
+        "protect_processes": True,
+    }
+    with pytest.raises(MsweaConfigError, match="write_fence.allow"):
+        validate_config(
+            _raw(environment="local", allow_unsandboxed=True, write_fence={"allow": []})
+        )
+    with pytest.raises(MsweaConfigError, match="absolute or start with ~"):
+        validate_config(
+            _raw(environment="local", allow_unsandboxed=True, write_fence={"allow": ["rel"]})
+        )
+    with pytest.raises(MsweaConfigError, match="single names/globs"):
+        validate_config(
+            _raw(
+                environment="local",
+                allow_unsandboxed=True,
+                write_fence={"allow": ["/tmp"], "deny_names": [".env/x"]},
+            )
+        )
+
+
+def test_write_fence_refuses_unknown_keys_docker_and_non_linux(monkeypatch) -> None:
+    local = {"environment": "local", "allow_unsandboxed": True}
+    with pytest.raises(MsweaConfigError, match="unknown write_fence key"):
+        validate_config(_raw(**local, write_fence={"allow": ["/tmp"], "mode": "x"}))
+    with pytest.raises(MsweaConfigError, match="cannot be used with environment 'docker'"):
+        validate_config(_raw(write_fence={"allow": ["/tmp"]}))
+    monkeypatch.setattr(mswea_comm.sys, "platform", "darwin")
+    with pytest.raises(MsweaConfigError, match="needs Linux"):
+        validate_config(_raw(**local, write_fence={"allow": ["/tmp"]}))
+
+
+def test_payload_carries_a_fence_only_when_configured(tmp_path: Path) -> None:
+    plain = build_payload(
+        validate_config(_raw(environment="local", allow_unsandboxed=True)),
+        req_id="req-1",
+        task="do it",
+        session_id="sess-42",
+        work_dir=_work(tmp_path),
+        state_path=tmp_path / "state.json",
+        view_log=tmp_path / "view.log",
+    )
+    assert "fence" not in plain
+    assert "env" not in plain["environment"]
+
+    fenced = build_payload(
+        validate_config(
+            _raw(
+                environment="local",
+                allow_unsandboxed=True,
+                write_fence={"allow": [str(tmp_path / "wt-*")]},
+            )
+        ),
+        req_id="req-1",
+        task="do it",
+        session_id="sess-42",
+        work_dir=_work(tmp_path),
+        state_path=tmp_path / "state.json",
+        view_log=tmp_path / "view.log",
+    )
+    assert fenced["fence"]["allow"] == [str(tmp_path / "wt-*")]
+    assert fenced["fence"]["work_dir"] == str(_work(tmp_path).resolve())
+    assert fenced["fence"]["session_id"] == "sess-42"
+    assert fenced["environment"].get("env") in (None, {})  # the runner adds the marker
+
+
 def _mount_source(args: list[str]) -> str:
     return args[args.index("-v") + 1].split(":/workspace")[0]
 

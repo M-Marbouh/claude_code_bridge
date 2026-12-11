@@ -32,11 +32,13 @@ import sys
 from pathlib import Path
 from typing import Any
 
+import mswea_guard
 from mswea_comm import (
     ANSWER_INSTRUCTION,
     FOLLOWUP,
     FOLLOWUP_INTERRUPTED_CHECKPOINT,
     FOLLOWUP_INTERRUPTED_ORPHAN,
+    RUNNER_LOCK_NAME,
     SUBMIT_COMMAND,
     mini_config_final_path,
     redact_secrets,
@@ -184,6 +186,40 @@ def _progress_log(path: Path, line: str) -> None:
 
 class StateUnreadable(RuntimeError):
     """The saved state exists but cannot be trusted as a conversation history."""
+
+
+class SessionBusy(RuntimeError):
+    """Another runner holds this session's `runner.lock`; do nothing else."""
+
+
+def acquire_runner_lock(session_dir: Path) -> int | None:
+    """Exclusive non-blocking `runner.lock`, held until this process exits.
+
+    The fd is opened without inheritance (PEP 446), so a command the runner
+    starts -- even a backgrounded one -- cannot keep the lock. `None` means the
+    lock is HELD by another runner, not that the session directory is broken.
+    `-1` means this platform has no `fcntl`: the lock is skipped (no refresh
+    protection there), exactly like the adapter's own lock helper (G5).
+    """
+    try:
+        import fcntl
+    except ImportError:  # pragma: no cover - native Windows
+        return -1
+
+    session_dir.mkdir(parents=True, exist_ok=True)
+    path = session_dir / RUNNER_LOCK_NAME
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    with contextlib.suppress(OSError):
+        os.fchmod(fd, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        return None
+    except OSError:
+        os.close(fd)
+        raise
+    return fd
 
 
 def load_prior_messages(state_path: Path) -> list[dict[str, Any]] | None:
@@ -475,6 +511,14 @@ def _build_config(mini: dict[str, Any], payload: dict[str, Any]) -> dict[str, An
     # G1(c): the environment block is REPLACED wholesale, never merged, so a
     # file spec cannot inject executable/run_args/forward_env.
     config["environment"] = dict(payload["environment"])
+    if payload.get("fence"):
+        # A2: the marker is the session id, inherited by every process this
+        # session starts. It is only added when a fence is configured, so a
+        # config without `write_fence` keeps byte-identical behaviour.
+        environment_config = config["environment"]
+        marker_env = dict(environment_config.get("env") or {})
+        marker_env[mswea_guard.SESSION_ENV] = str(payload.get("session_id") or "")
+        environment_config["env"] = marker_env
 
     model = dict(config.get("model") or {})
     _reject_class_keys(model, "model")
@@ -534,8 +578,44 @@ def agent_settings(config: dict[str, Any], payload: dict[str, Any]) -> dict[str,
     return settings
 
 
+# G6: the lock fd lives until the PROCESS exits, not just until run_turn
+# returns: main() emits the final JSON line after run_turn, and a reset landing
+# in that window must still see the runner as alive. Keyed by session dir so a
+# second in-process turn (tests) reuses the lock instead of deadlocking.
+_RUNNER_LOCKS: dict[str, int] = {}
+
+
+def release_runner_locks() -> None:
+    """Test-only: release the process-lifetime runner locks held in-process."""
+    while _RUNNER_LOCKS:
+        _key, fd = _RUNNER_LOCKS.popitem()
+        with contextlib.suppress(OSError):
+            os.close(fd)
+
+
 def run_turn(mini: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
     state_path = Path(payload["state_path"]).expanduser()
+    # A1: the runner's own lifetime lock, taken before reading state. It closes
+    # the reset race a dead daemon would otherwise open and keeps two runners
+    # from overlapping in live mode.
+    lock_key = str(state_path.parent)
+    runner_lock = _RUNNER_LOCKS.get(lock_key)
+    if runner_lock is None:
+        runner_lock = acquire_runner_lock(state_path.parent)
+        if runner_lock == -1:
+            # G5: no fcntl on this platform; there is no runner lock to hold.
+            runner_lock = -1
+        elif runner_lock is None:
+            raise SessionBusy("another mswea runner holds this session")
+        else:
+            _RUNNER_LOCKS[lock_key] = runner_lock
+    # Deliberately NOT closed here (G6): the holder keeps it until process exit.
+    return _run_turn_locked(mini, payload, state_path)
+
+
+def _run_turn_locked(
+    mini: dict[str, Any], payload: dict[str, Any], state_path: Path
+) -> dict[str, Any]:
     view_log = Path(payload["view_log"]).expanduser()
     prior = load_prior_messages(state_path)
 
@@ -553,6 +633,16 @@ def run_turn(mini: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
         if config["environment"].get("environment_class") == "docker"
         else "local",
     )
+    fence = payload.get("fence")
+    if fence:
+        mswea_guard.wrap_environment(
+            environment,
+            fence,
+            submit_command=SUBMIT_COMMAND,
+            on_refusal=lambda reason: _progress_log(
+                view_log, f"[fence] refused: {reason}"
+            ),
+        )
     agent_cls = make_agent_class(mini)
     agent = agent_cls(model, environment, **agent_cfg)
     agent._view_log = view_log
@@ -563,6 +653,8 @@ def run_turn(mini: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
         # The ask text itself is unchanged in the receipt; this instruction is
         # runner-only and tells the model where the captured answer must go.
         task = f"{task}\n\n{ANSWER_INSTRUCTION}"
+        if fence:
+            task = f"{task}\n\n{mswea_guard.fence_rule_text(fence)}"
     result = agent.run(task, prior_messages=prior)
     reply = str(getattr(agent, "accepted_reply", "") or "")
     _progress_log(
@@ -613,6 +705,9 @@ def main() -> int:
 
     try:
         out = run_turn(mini, payload)
+    except SessionBusy:
+        _emit({"exit_status": "SessionBusy", "error": "another runner holds this session"})
+        return 1
     except StateUnreadable as exc:
         return _fail(exc)
     except Exception as exc:

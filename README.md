@@ -45,7 +45,13 @@ each ask runs one short runner process, writes progress to the pane, then exits.
 There is no mswea-specific server or daemon (the shared askd daemon spawns the
 runner), and nothing is pasted into the pane. A session's
 saved trajectory lives at `~/.ccb/mswea/<session_id>/state.json`, so a
-second ask remembers the first; a new launch starts fresh.
+second ask remembers the first; a new launch starts fresh. `autonew mswea`
+clears that conversation without touching the pane: it refuses unless the
+project publishes exactly one live mswea session, both the daemon's and the
+runner's session locks are free, and no recorded run is still alive; the old
+history is kept as `state.json.superseded-*`. A runner already running at
+install time has no `runner.lock`, so for that one runner the daemon's
+`run.lock` is the only protection.
 
 Configuration is **user-level only** — a project is never allowed to choose what
 runs on your host or where your API key is sent:
@@ -66,6 +72,20 @@ runs on your host or where your API key is sent:
   one) is masked with a tmpfs. `"environment": "local"` runs on the host and
   additionally requires `"allow_unsandboxed": true`; without it the ask fails
   closed.
+- `"write_fence"` (optional, `environment: local` only) is a command-level
+  **mistake guard**, not a security boundary: every write is a shell command, so
+  CCB checks the command text before mini runs it. `allow` names the write roots
+  (globs; `~` is expanded) and the ask's work directory is always allowed;
+  `deny` roots/globs beat `allow`; `deny_names` (default `.env`, `.env.*`) and
+  `deny_segments` (default `.git`) are refused at any depth. Recursive deletes
+  and copies are scanned for those names, archive extraction/`patch` are
+  refused, and `kill` may signal only processes carrying this session's marker.
+  A refused command is not run and mini gets a normal observation with
+  returncode 126, plus one `[fence]` line in the viewer log. Scripts the model
+  runs from files (`python x.py`, `npm test`) are not inspected, and the
+  bounded recursive scan does not descend into `node_modules`.
+  `"protect_processes": false` disables the kill rule. Without this key the
+  runner and payload are byte-identical to before.
 - The default **workspace mode is `snapshot`**: CCB copies the project's
   committed files (`HEAD`) into `~/.ccb/mswea/<session_id>/ws` and mounts
   that. An agent cannot read an untracked `.env`/`.mcp.json` or rewrite your

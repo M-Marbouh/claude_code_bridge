@@ -265,6 +265,8 @@ class ProviderRequest:
     caller_pane_id: str = ""
     caller_terminal: str = ""
     caller_work_dir: str = ""
+    # Original launch/session id captured at ask time (request-bound evidence).
+    caller_session_id: str = ""
     # Route snapshot: the exact destination this request was resolved to in
     # client-side preflight, if any. Defaults to the empty `ResolvedRoute`
     # (`route.present` is False), so every existing construction site is

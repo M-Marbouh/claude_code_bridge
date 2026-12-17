@@ -93,6 +93,7 @@ def _run_hook_async(
     caller_terminal: str = "",
     caller_live_id: str = "",
     route_launch_id: str = "",
+    caller_session_id: str = "",
 ) -> None:
     """Run the completion hook in a background thread."""
     if not env_bool("CCB_COMPLETION_HOOK_ENABLED", True):
@@ -121,6 +122,20 @@ def _run_hook_async(
 
             if not script:
                 return
+
+            # Request-bound caller launch evidence: prefer the value captured
+            # at ask time; fall back to the receipt written at ask time when
+            # an older caller did not thread it through.
+            effective_caller_session_id = (caller_session_id or "").strip()
+            if not effective_caller_session_id and req_id:
+                try:
+                    from task_receipts import find_receipt
+
+                    found = find_receipt(req_id)
+                    if found is not None:
+                        effective_caller_session_id = str(found[1].get("caller_session_id") or "").strip()
+                except Exception:
+                    pass
 
             # Use sys.executable to run the script (cross-platform, no shebang dependency)
             cmd = [
@@ -151,6 +166,8 @@ def _run_hook_async(
                 "CCB_CALLER_TERMINAL",
                 "CCB_ROUTE_LAUNCH_ID",
                 "CCB_CALLER_LIVE_ID",
+                "CCB_CALLER_SESSION_ID",
+                "CCB_CALLER_LAUNCH_ID",
             ):
                 env.pop(_stale_key, None)
             env["CCB_CALLER"] = caller  # Ensure caller is passed via env var
@@ -179,6 +196,8 @@ def _run_hook_async(
                 env["CCB_ROUTE_LAUNCH_ID"] = route_launch_id
             if caller_live_id:
                 env["CCB_CALLER_LIVE_ID"] = caller_live_id
+            if effective_caller_session_id:
+                env["CCB_CALLER_SESSION_ID"] = effective_caller_session_id
 
             # Pass reply via stdin to avoid command line length limits
             # Use longer timeout for SMTP retries (3 retries * 8s max backoff + send time)
@@ -214,6 +233,7 @@ def notify_completion(
     caller_terminal: str = "",
     caller_live_id: str = "",
     route_launch_id: str = "",
+    caller_session_id: str = "",
 ) -> None:
     """
     Notify the caller that a CCB delegation task has completed.
@@ -237,6 +257,8 @@ def notify_completion(
         route_launch_id: The launch registry scope `caller_live_id` (and
             `caller_pane_id`) should be re-confirmed against. Empty has the
             same no-op effect as an empty `caller_live_id`.
+        caller_session_id: The caller's launch/session id captured at ask
+            time (the original launch this delivery belongs to).
     """
     normalized_status = normalize_completion_status(status, done_seen=done_seen)
     _run_hook_async(
@@ -255,4 +277,5 @@ def notify_completion(
         caller_terminal,
         caller_live_id,
         route_launch_id,
+        caller_session_id,
     )

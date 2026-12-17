@@ -784,6 +784,7 @@ class UnifiedAskDaemon:
                 caller_pane_id=str(msg.get("caller_pane_id") or ""),
                 caller_terminal=str(msg.get("caller_terminal") or ""),
                 caller_work_dir=str(msg.get("caller_work_dir") or ""),
+                caller_session_id=str(msg.get("caller_session_id") or ""),
                 route=route,
                 peer_destination=peer_destination,
                 kind=kind,
@@ -1326,6 +1327,7 @@ class UnifiedAskDaemon:
             quiet=True,
             message="",
             caller=str(msg.get("caller") or ""),
+            caller_session_id=str(msg.get("caller_session_id") or ""),
             delivery_only=bool(msg.get("delivery_only") or False),
             route=route if isinstance(route, ResolvedRoute) else ResolvedRoute(),
             peer_destination=(

@@ -86,6 +86,7 @@ def _persist_and_notify(task: QueuedTask, req: ProviderRequest, result: Provider
         caller_terminal=req.caller_terminal,
         caller_live_id=req.route.caller_live_id if req.route.present else "",
         route_launch_id=req.route.launch_id if req.route.present else "",
+        caller_session_id=req.caller_session_id,
     )
     return result
 

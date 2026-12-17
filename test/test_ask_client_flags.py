@@ -107,6 +107,18 @@ def test_unified_daemon_request_omits_show_tier_by_default(monkeypatch, tmp_path
     assert "show_tier" not in sent
 
 
+def test_unified_daemon_request_captures_caller_session_id_at_ask_time(
+    monkeypatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("CCB_SESSION_ID", "ai-launch-1")
+    sent = _capture_unified_request(monkeypatch, tmp_path, show_tier_env=None)
+    assert sent["caller_session_id"] == "ai-launch-1"
+
+    monkeypatch.setenv("CCB_CALLER_SESSION_ID", "ai-captured-1")
+    sent = _capture_unified_request(monkeypatch, tmp_path, show_tier_env=None)
+    assert sent["caller_session_id"] == "ai-captured-1"
+
+
 def test_caller_pane_prefers_active_tmux_over_outer_wezterm(monkeypatch) -> None:
     ask = _load_ask_module()
     monkeypatch.setenv("TMUX_PANE", "%7")
@@ -1509,6 +1521,7 @@ def test_default_async_background_script_carries_resolved_route_via_env(
         return True
 
     monkeypatch.setenv("CCB_CALLER", "claude")
+    monkeypatch.setenv("CCB_CALLER_SESSION_ID", "ai-live-launch")
     monkeypatch.setattr(ask.tempfile, "gettempdir", lambda: str(tmp_path))
     monkeypatch.setattr(ask, "make_task_id", lambda: "task-fixed")
     monkeypatch.setattr(ask, "_cleanup_task_logs", lambda _path: None)
@@ -1529,11 +1542,50 @@ def test_default_async_background_script_carries_resolved_route_via_env(
         assert "$env:CCB_ROUTE_LIVE_ID = 's2'" in content
         assert "$env:CCB_ROUTE_LAUNCH_ID = 'ai-1'" in content
         assert "$env:CCB_ROUTE_CALLER_LIVE_ID = 's1'" in content
+        assert "$env:CCB_CALLER_SESSION_ID = 'ai-live-launch'" in content
     else:
         content = (log_dir / "ask-codex-task-fixed.sh").read_text(encoding="utf-8")
         assert "export CCB_ROUTE_LIVE_ID=s2" in content
         assert "export CCB_ROUTE_LAUNCH_ID=ai-1" in content
         assert "export CCB_ROUTE_CALLER_LIVE_ID=s1" in content
+        assert "export CCB_CALLER_SESSION_ID=ai-live-launch" in content
+
+
+def test_default_async_script_quotes_caller_session_id_safely(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    import shlex
+
+    ask = _load_ask_module()
+    context = ask._UnifiedDaemonContext(Path("/tmp/askd.json"), {"token": "tok"}, Path.cwd())
+
+    class _Proc:
+        pid = 999
+
+    def _fake_preflight(_provider, *, work_dir=None, caller_pane_id="", caller_terminal="",
+                        caller_live_id="", caller_token="", caller_member_id="",
+                        caller_member_token="", caller_launch_id="", route_out=None,
+                        **kwargs):
+        return True
+
+    tricky = "ai-1'; echo PWNED; $(id) \"quoted\""
+    monkeypatch.setenv("CCB_CALLER", "claude")
+    monkeypatch.setenv("CCB_CALLER_SESSION_ID", tricky)
+    monkeypatch.setattr(ask.tempfile, "gettempdir", lambda: str(tmp_path))
+    monkeypatch.setattr(ask, "make_task_id", lambda: "task-quote")
+    monkeypatch.setattr(ask, "_cleanup_task_logs", lambda _path: None)
+    monkeypatch.setattr(ask, "_use_unified_daemon", lambda: True)
+    monkeypatch.setattr(ask, "_resolve_unified_daemon_context", lambda: context)
+    monkeypatch.setattr(ask, "_preflight_target", _fake_preflight)
+    monkeypatch.setattr(ask.subprocess, "Popen", lambda *a, **k: _Proc())
+
+    rc = ask.main(["ask", "codex", "hello"])
+    assert rc == ask.EXIT_OK
+    log_dir = tmp_path / "ccb-tasks"
+    content = (log_dir / "ask-codex-task-quote.sh").read_text(encoding="utf-8")
+    assert f"export CCB_CALLER_SESSION_ID={shlex.quote(tricky)}\n" in content
+    assert 'export CCB_CALLER_SESSION_ID="ai-1\'; echo' not in content
 
 
 def test_managed_codex_background_submits_to_host_daemon_without_detached_child(

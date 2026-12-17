@@ -122,6 +122,106 @@ def _registry_owner_alive(data: Dict[str, Any]) -> Optional[bool]:
         return None
 
 
+LAUNCH_ACCEPTING_DELIVERIES = "accepting_deliveries"
+LAUNCH_ENDING_AT = "ending_at"
+LAUNCH_ENDING_MARKER_SUFFIX = ".ended"
+
+
+def launch_ending_marker_path(session_id: str) -> Path:
+    """The independent, launch-specific ending marker beside the registry.
+
+    No registry writer rewrites or deletes this file, so an older unlocked
+    read-modify-write of the JSON record can never resurrect an ended launch.
+    """
+    return _registry_dir() / f"{REGISTRY_PREFIX}{str(session_id or '').strip()}{LAUNCH_ENDING_MARKER_SUFFIX}"
+
+
+def _launch_ending_marker_exists(session_id: str) -> bool:
+    session_id = (session_id or "").strip()
+    if not session_id:
+        return False
+    try:
+        return launch_ending_marker_path(session_id).exists()
+    except Exception:
+        return False
+
+
+def _session_id_from_record(record: Dict[str, Any]) -> str:
+    if not isinstance(record, dict):
+        return ""
+    return str(record.get("ccb_session_id") or record.get("session_id") or "").strip()
+
+
+def launch_record_ended(record: Dict[str, Any]) -> bool:
+    """True when a launch is marked ended, by its independent marker file
+    (authoritative) or the legacy in-record compatibility fields."""
+    if not isinstance(record, dict):
+        return True
+    session_id = _session_id_from_record(record)
+    if session_id and _launch_ending_marker_exists(session_id):
+        return True
+    accepting = record.get(LAUNCH_ACCEPTING_DELIVERIES)
+    if accepting is False:
+        return True
+    if isinstance(accepting, str) and accepting.strip().lower() in ("0", "false", "no", "off"):
+        return True
+    ending = record.get(LAUNCH_ENDING_AT)
+    if isinstance(ending, (int, float)) and ending:
+        return True
+    if isinstance(ending, str) and ending.strip():
+        return True
+    return False
+
+
+def mark_launch_ending(
+    session_id: str,
+    *,
+    project_id: str = "",
+    work_dir: str = "",
+    terminal: str = "",
+) -> bool:
+    """Durably and irreversibly mark a launch's caller panes as ended.
+
+    The independent marker file is authoritative and written before the
+    best-effort in-record compatibility fields. Returns False when the marker
+    could not be created.
+    """
+    session_id = (session_id or "").strip()
+    if not session_id:
+        return False
+    marker_path = launch_ending_marker_path(session_id)
+    marker_payload = json.dumps(
+        {
+            "ccb_session_id": session_id,
+            LAUNCH_ACCEPTING_DELIVERIES: False,
+            LAUNCH_ENDING_AT: time.strftime("%Y-%m-%d %H:%M:%S"),
+        },
+        ensure_ascii=False,
+    )
+    try:
+        marker_path.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_text(marker_path, marker_payload + "\n")
+    except Exception as exc:
+        _debug(f"Failed to write launch ending marker {marker_path}: {exc}")
+        return False
+    record: Dict[str, Any] = {
+        "ccb_session_id": session_id,
+        LAUNCH_ACCEPTING_DELIVERIES: False,
+        LAUNCH_ENDING_AT: time.strftime("%Y-%m-%d %H:%M:%S"),
+    }
+    if project_id:
+        record["ccb_project_id"] = project_id
+    if work_dir:
+        record["work_dir"] = work_dir
+    if terminal:
+        record["terminal"] = terminal
+    try:
+        upsert_registry(record)
+    except Exception:
+        pass
+    return True
+
+
 def _load_registry_file(path: Path) -> Optional[Dict[str, Any]]:
     try:
         with path.open("r", encoding="utf-8") as handle:
@@ -357,6 +457,10 @@ def confirm_caller_pane(
     record = load_registry_by_session_id(launch_id)
     if record is None:
         return None
+    if launch_record_ended(record):
+        return None
+    if _registry_owner_alive(record) is False:
+        return None
 
     inventory = read_inventory_for_record(record)
     if inventory.status == INVENTORY_INVALID:
@@ -473,6 +577,11 @@ def validate_route(
         return Resolution(
             error=UNAVAILABLE,
             detail="routed destination is gone or its launch record is no longer readable",
+        )
+    if launch_record_ended(record):
+        return Resolution(
+            error=UNAVAILABLE,
+            detail="the launch that owns this destination has ended",
         )
 
     inventory = read_inventory_for_record(record)
@@ -824,6 +933,9 @@ def upsert_registry(record: Dict[str, Any]) -> bool:
         str(data.get("ccb_project_id") or "").strip(),
     )
 
+    existing_ended = launch_record_ended(data) if data else False
+    existing_ending_at = data.get(LAUNCH_ENDING_AT) if data else None
+
     # A write that itself carries a `live_sessions` key is "inventory-carrying".
     # Such a write must not silently merge over — i.e. implicitly repair — an
     # inventory that is already broken on disk; that would launder a broken
@@ -935,14 +1047,23 @@ def upsert_registry(record: Dict[str, Any]) -> bool:
             by_live_id[lid] = dict(entry)
         pending_live_sessions = list(by_live_id.values())
 
-    # Top-level fields.
+    # Top-level fields. An ended mark is irreversible: later writes (binding
+    # updates, provider refreshes) may not clear or contradict it.
     for key, value in record.items():
         if value is None:
             continue
         if key in {"providers", "provider", "live_sessions"}:
             continue
+        if existing_ended and key in {LAUNCH_ACCEPTING_DELIVERIES, LAUNCH_ENDING_AT}:
+            if key == LAUNCH_ENDING_AT and value and not data.get(LAUNCH_ENDING_AT):
+                data[LAUNCH_ENDING_AT] = value
+            continue
         # Legacy provider-scoped keys stay duplicated for compatibility but won't be used for routing.
         data[key] = value
+    if existing_ended:
+        data[LAUNCH_ACCEPTING_DELIVERIES] = False
+        if existing_ending_at and not data.get(LAUNCH_ENDING_AT):
+            data[LAUNCH_ENDING_AT] = existing_ending_at
 
     if pending_live_sessions is not None:
         # Second validation pass: now that this write's top-level fields

@@ -206,6 +206,11 @@ def _caller_pane_info() -> tuple[str, str]:
     return "", ""
 
 
+def _caller_session_id() -> str:
+    """The caller's launch/session id captured at ask time."""
+    return (os.environ.get("CCB_CALLER_SESSION_ID") or os.environ.get("CCB_SESSION_ID") or "").strip()
+
+
 # A route resolved by one `ask` invocation's preflight must reach the
 # `--foreground` re-invocation the default async path spawns as a detached
 # child process, WITHOUT that child resolving it again — these are the only
@@ -703,6 +708,7 @@ def _send_via_unified_daemon(
         "caller": caller,
         "caller_pane_id": caller_pane_id,
         "caller_terminal": caller_terminal,
+        "caller_session_id": _caller_session_id(),
         "delivery_only": delivery_only,
         "suppress_completion_hook": suppress_completion_hook,
         "async_submit": async_submit,
@@ -2764,6 +2770,11 @@ def main(argv: list[str]) -> int:
             win_pane_env_lines += f'$env:CCB_CALLER_PANE_ID = "{win_caller_pane_id}"\n'
         if win_caller_terminal:
             win_pane_env_lines += f'$env:CCB_CALLER_TERMINAL = "{win_caller_terminal}"\n'
+        win_caller_session_id = _caller_session_id()
+        if win_caller_session_id:
+            win_pane_env_lines += (
+                f"$env:CCB_CALLER_SESSION_ID = {_ps1_literal(win_caller_session_id)}\n"
+            )
         # Carry the route this process already resolved into the detached
         # `--foreground` re-invocation, so it never resolves a second time.
         win_pane_env_lines += _route_env_export_lines(local_route, style="ps1", task_id=task_id)
@@ -2821,6 +2832,11 @@ exit $rc
             pane_env_lines += f'export CCB_CALLER_PANE_ID="{bg_pane_id}"\n'
         if bg_terminal:
             pane_env_lines += f'export CCB_CALLER_TERMINAL="{bg_terminal}"\n'
+        bg_caller_session_id = _caller_session_id()
+        if bg_caller_session_id:
+            pane_env_lines += (
+                f"export CCB_CALLER_SESSION_ID={shlex.quote(bg_caller_session_id)}\n"
+            )
         # Carry the route this process already resolved into the detached
         # `--foreground` re-invocation, so it never resolves a second time.
         pane_env_lines += _route_env_export_lines(local_route, style="sh", task_id=task_id)

@@ -103,6 +103,8 @@ def test_completion_hook_wezterm_fallback_honors_send_failure(monkeypatch) -> No
 
     def _fake_run(cmd, **kwargs):
         calls.append(cmd)
+        if "list" in cmd:
+            return SimpleNamespace(returncode=0, stdout='[{"pane_id": "pane-1"}]', stderr="")
         return SimpleNamespace(returncode=1, stdout="", stderr="err")
 
     monkeypatch.setattr(hook.subprocess, "run", _fake_run)
@@ -110,9 +112,10 @@ def test_completion_hook_wezterm_fallback_honors_send_failure(monkeypatch) -> No
     ok = hook.send_via_wezterm("pane-1", "hello", {})
 
     assert ok is False
-    assert len(calls) == 2
-    assert "send-text" in calls[0]
-    assert "--no-paste" in calls[1]
+    send_calls = [call for call in calls if "list" not in call]
+    assert len(send_calls) == 2
+    assert "send-text" in send_calls[0]
+    assert "--no-paste" in send_calls[1]
 
 
 def test_completion_hook_wezterm_send_key_fallbacks_to_cr(monkeypatch) -> None:
@@ -124,6 +127,8 @@ def test_completion_hook_wezterm_send_key_fallbacks_to_cr(monkeypatch) -> None:
 
     def _fake_run(cmd, **kwargs):
         calls.append(cmd)
+        if "list" in cmd:
+            return SimpleNamespace(returncode=0, stdout='[{"pane_id": "pane-1"}]', stderr="")
         if "send-key" in cmd:
             return SimpleNamespace(returncode=1, stdout="", stderr="")
         if "--no-paste" in cmd and kwargs.get("input") == b"\r":

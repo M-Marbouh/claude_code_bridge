@@ -51,7 +51,13 @@ from session_utils import (
     resolve_project_config_dir,
     safe_write_session,
 )
-from pane_registry import upsert_registry, load_registry_by_project_id, load_registry_by_session_id, read_inventory_for_record
+from pane_registry import (
+    upsert_registry,
+    load_registry_by_project_id,
+    load_registry_by_session_id,
+    read_inventory_for_record,
+    mark_launch_ending,
+)
 from project_id import compute_ccb_project_id
 from providers import CASK_CLIENT_SPEC, GASK_CLIENT_SPEC, OASK_CLIENT_SPEC, LASK_CLIENT_SPEC, HASK_CLIENT_SPEC, PI_CLIENT_SPEC, MSWEA_CLIENT_SPEC
 from process_lock import ProviderLock
@@ -828,6 +834,35 @@ def _resolve_status_bar_layout(config_data: dict) -> str:
         file=sys.stderr,
     )
     return "slim"
+
+
+def _discard_pending_tty_input() -> None:
+    """Discard bytes queued in the terminal input queue at launcher exit.
+
+    Flushes only when stdin is a real tty, termios exists, and this process
+    owns the terminal's foreground process group
+    (``os.tcgetpgrp(fd) == os.getpgrp()``). A background caller or a stdin
+    redirected to an unrelated pty is skipped: never flush another terminal's
+    queue and never risk a SIGTTOU stop.
+
+    Residual: a marker write failure while the launcher is alive can still
+    deliver during shutdown. A5 reduces that window only on a POSIX foreground
+    tty -- not after the flush, not on Windows, not with non-tty stdin, and
+    single-provider OpenCode's execvpe handoff bypasses launcher cleanup
+    entirely.
+    """
+    try:
+        import termios
+
+        stdin = sys.stdin
+        if stdin is None or not stdin.isatty():
+            return
+        fd = stdin.fileno()
+        if os.tcgetpgrp(fd) != os.getpgrp():
+            return
+        termios.tcflush(fd, termios.TCIFLUSH)
+    except Exception:
+        return
 
 
 class AILauncher:
@@ -4372,6 +4407,43 @@ class AILauncher:
         print(f"✅ {t('started_backend', provider='Claude', terminal=f'{self.terminal_type} pane', pane_id=pane_id)}")
         return pane_id
 
+    def _deactivate_launch_session_files(self) -> None:
+        """Mark session files owned by this exiting launch inactive.
+
+        Never touches another launch's files in the same project: a file is
+        only deactivated when its own ``session_id`` matches this launch.
+        """
+        session_files = [
+            self._project_session_file(".codex-session"),
+            self._project_session_file(".gemini-session"),
+            self._project_session_file(".opencode-session"),
+            self._project_session_file(".claude-session"),
+            self._project_session_file(".hermes-session"),
+            self._project_session_file(".pi-session"),
+            self._project_session_file(".mswea-session"),
+        ]
+        if self._live_slots:
+            session_files = [
+                self.runtime_dir / live_id / f".{provider}-session"
+                if self.providers.count(provider) > 1
+                else resolve_project_config_dir(self.project_root) / f".{provider}-session"
+                for provider, live_id in zip(self.providers, self._live_slots)
+            ]
+        for session_file in session_files:
+            if session_file.exists():
+                try:
+                    data = self._read_json_file(session_file)
+                    if not data:
+                        continue
+                    owner = str(data.get("session_id") or data.get("ccb_session_id") or "").strip()
+                    if owner != self.session_id:
+                        continue
+                    data["active"] = False
+                    data["ended_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+                    safe_write_session(session_file, json.dumps(data, ensure_ascii=False, indent=2))
+                except Exception:
+                    pass
+
     def cleanup(
         self,
         *,
@@ -4384,123 +4456,136 @@ class AILauncher:
             return
         self._cleaned = True
 
-        # A launch's claims die with it. A fresh launch -- including `ccb -r`
-        # -- mints new credentials and must inherit no assignment.
         try:
-            from live_roles import invalidate_roles_for_launch
 
-            invalidate_roles_for_launch(self.session_id)
-        except Exception:
-            pass
-
-        # Stop watchdog thread first
-        self._stop_daemon_watchdog()
-
-        if not quiet:
-            print(f"\n🧹 {t('cleaning_up')}")
-
-        # Revert tmux UI theming early so the user's session returns to normal even if cleanup fails later.
-        try:
-            self._set_tmux_ui_active(False)
-        except Exception:
-            pass
-
-        # Best-effort cleanup of leftover `tmpclaude-*-cwd` artifacts.
-        try:
-            _cleanup_tmpclaude_artifacts()
-        except Exception:
-            pass
-
-        # Best-effort cleanup of stale runtime dirs in temp (crash leftovers).
-        try:
-            _cleanup_stale_runtime_dirs(exclude=self.runtime_dir)
-        except Exception:
-            pass
-
-        # Best-effort daemon log slimming (cache/legacy dirs).
-        try:
-            _shrink_ccb_logs()
-        except Exception:
-            pass
-
-        if kill_panes:
-            if self.terminal_type == "wezterm":
-                backend = WeztermBackend()
-                for pane_id in list(self.wezterm_panes.values()) + list(self.extra_panes.values()):
-                    if pane_id:
-                        backend.kill_pane(pane_id)
-            else:
-                backend = TmuxBackend()
-                for pane_id in list(self.tmux_panes.values()) + list(self.extra_panes.values()):
-                    if pane_id:
-                        backend.kill_pane(pane_id)
-
-            # A Codex bridge is not a pane and no pane holds it: with the panes
-            # gone it has no target left, and the runtime dir is about to be
-            # removed under it. Stops only pids whose argv proves ownership of
-            # THIS runtime dir by THIS launcher's bridge script.
-            try:
-                _stop_codex_bridges(self.runtime_dir, self.script_dir / "lib" / CODEX_BRIDGE_SCRIPT)
-            except Exception:
-                pass
-
-        if clear_sessions:
-            session_files = [
-                self._project_session_file(".codex-session"),
-                self._project_session_file(".gemini-session"),
-                self._project_session_file(".opencode-session"),
-                self._project_session_file(".claude-session"),
-                self._project_session_file(".hermes-session"),
-                self._project_session_file(".mswea-session"),
-            ]
-            if self._live_slots:
-                session_files = [
-                    self.runtime_dir / live_id / f".{provider}-session"
-                    if self.providers.count(provider) > 1
-                    else resolve_project_config_dir(self.project_root) / f".{provider}-session"
-                    for provider, live_id in zip(self.providers, self._live_slots)
-                ]
-            for session_file in session_files:
-                if session_file.exists():
-                    try:
-                        data = self._read_json_file(session_file)
-                        if not data:
-                            continue
-                        if self._live_slots and data.get("session_id") != self.session_id:
-                            continue
-                        data["active"] = False
-                        data["ended_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
-                        safe_write_session(session_file, json.dumps(data, ensure_ascii=False, indent=2))
-                    except Exception:
-                        pass
-            self._publish_live_inventory()
-
-        # Ensure unified askd daemon exits when CCB exits (with ownership safety).
-        try:
-            askd_state = state_file_path("askd.json")
-
-            # Read askd state to check ownership
-            askd_st = {}
-            if askd_state and askd_state.exists():
+            # FIRST statement: durably mark this launch's caller panes as no
+            # longer accepting deliveries, before anything below (especially
+            # kill_panes) can end in-flight tasks and fire completion hooks.
+            marked = False
+            for _attempt in (1, 2):
                 try:
-                    with open(askd_state, "r", encoding="utf-8") as f:
-                        askd_st = json.load(f)
+                    if mark_launch_ending(
+                        self.session_id,
+                        project_id=self.project_id,
+                        work_dir=str(self.project_root),
+                        terminal=self.terminal_type or "",
+                    ):
+                        marked = True
+                        break
+                except Exception:
+                    pass
+            if not marked:
+                print(
+                    f"⚠️ Failed to record launch ending marker for {self.session_id}; "
+                    "completion delivery will rely on launcher-liveness refusal.",
+                    file=sys.stderr,
+                )
+
+            # Deactivate this launch's own session files before killing provider
+            # panes; the final deactivation below remains as a backstop.
+            if clear_sessions:
+                try:
+                    self._deactivate_launch_session_files()
                 except Exception:
                     pass
 
-            should_shutdown, _reason = _should_shutdown_shared_askd(askd_st, owner_pid=self.ccb_pid)
-            if should_shutdown:
-                shutdown_daemon("ask", 1.0, askd_state)
-        except Exception:
-            pass
+            # A launch's claims die with it. A fresh launch -- including `ccb -r`
+            # -- mints new credentials and must inherit no assignment.
+            try:
+                from live_roles import invalidate_roles_for_launch
 
-        if remove_runtime:
-            import shutil
-            if self.runtime_dir.exists():
-                shutil.rmtree(self.runtime_dir, ignore_errors=True)
+                invalidate_roles_for_launch(self.session_id)
+            except Exception:
+                pass
 
-        if not quiet:
-            print(f"✅ {t('cleanup_complete')}")
+            # Stop watchdog thread first
+            self._stop_daemon_watchdog()
+
+            if not quiet:
+                print(f"\n🧹 {t('cleaning_up')}")
+
+            # Revert tmux UI theming early so the user's session returns to normal even if cleanup fails later.
+            try:
+                self._set_tmux_ui_active(False)
+            except Exception:
+                pass
+
+            # Best-effort cleanup of leftover `tmpclaude-*-cwd` artifacts.
+            try:
+                _cleanup_tmpclaude_artifacts()
+            except Exception:
+                pass
+
+            # Best-effort cleanup of stale runtime dirs in temp (crash leftovers).
+            try:
+                _cleanup_stale_runtime_dirs(exclude=self.runtime_dir)
+            except Exception:
+                pass
+
+            # Best-effort daemon log slimming (cache/legacy dirs).
+            try:
+                _shrink_ccb_logs()
+            except Exception:
+                pass
+
+            if kill_panes:
+                if self.terminal_type == "wezterm":
+                    backend = WeztermBackend()
+                    for pane_id in list(self.wezterm_panes.values()) + list(self.extra_panes.values()):
+                        if pane_id:
+                            backend.kill_pane(pane_id)
+                else:
+                    backend = TmuxBackend()
+                    for pane_id in list(self.tmux_panes.values()) + list(self.extra_panes.values()):
+                        if pane_id:
+                            backend.kill_pane(pane_id)
+
+                # A Codex bridge is not a pane and no pane holds it: with the panes
+                # gone it has no target left, and the runtime dir is about to be
+                # removed under it. Stops only pids whose argv proves ownership of
+                # THIS runtime dir by THIS launcher's bridge script.
+                try:
+                    _stop_codex_bridges(self.runtime_dir, self.script_dir / "lib" / CODEX_BRIDGE_SCRIPT)
+                except Exception:
+                    pass
+
+            if clear_sessions:
+                self._deactivate_launch_session_files()
+                self._publish_live_inventory()
+
+            # Ensure unified askd daemon exits when CCB exits (with ownership safety).
+            try:
+                askd_state = state_file_path("askd.json")
+
+                # Read askd state to check ownership
+                askd_st = {}
+                if askd_state and askd_state.exists():
+                    try:
+                        with open(askd_state, "r", encoding="utf-8") as f:
+                            askd_st = json.load(f)
+                    except Exception:
+                        pass
+
+                should_shutdown, _reason = _should_shutdown_shared_askd(askd_st, owner_pid=self.ccb_pid)
+                if should_shutdown:
+                    shutdown_daemon("ask", 1.0, askd_state)
+            except Exception:
+                pass
+
+            if remove_runtime:
+                import shutil
+                if self.runtime_dir.exists():
+                    shutil.rmtree(self.runtime_dir, ignore_errors=True)
+
+            if not quiet:
+                print(f"✅ {t('cleanup_complete')}")
+        finally:
+            # A5: discard pending tty input even if a cleanup step raised.
+            # Residual = marker write fails while launcher is alive; A5 reduces
+            # it only on a POSIX foreground tty (not after flush, not Windows,
+            # not non-tty stdin); single-provider OpenCode's execvpe handoff
+            # bypasses launcher cleanup entirely.
+            _discard_pending_tty_input()
 
     def run_up(self) -> int:
         git_info = _get_git_info()

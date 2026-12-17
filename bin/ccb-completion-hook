@@ -43,6 +43,7 @@ from completion_hook import (
 )
 from session_utils import find_project_session_file
 from reply_artifacts import prepare_agent_visible_reply
+from live_sessions import _parse_active, INVENTORY_INVALID
 
 setup_windows_encoding()
 
@@ -136,7 +137,151 @@ def _work_dirs_compatible(session_work_dir: str, request_work_dir: str) -> bool:
     return _path_is_same_or_parent(session_work_dir, request_work_dir)
 
 
-def send_via_terminal(pane_id: str, message: str, terminal: str, session_data: dict) -> bool:
+DELIVERY_SUPPRESSED = "suppressed"
+
+_SHELL_NAMES = {
+    "bash", "zsh", "sh", "dash", "fish", "ksh", "tcsh", "mksh", "nu", "pwsh",
+}
+
+_ACTIVE_GATE = None  # callable returning (allowed: bool, reason: str)
+_LAST_GATE_REASON = ""
+
+
+def _is_shell_command(command: str) -> bool:
+    name = (command or "").strip().lower()
+    if not name:
+        return False
+    name = name.rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
+    if name.endswith(".exe"):
+        name = name[:-4]
+    name = name.lstrip("-")
+    return name in _SHELL_NAMES
+
+
+def _tmux_pane_current_command(pane_id: str) -> str | None:
+    """Foreground command, or None when the probe failed/timed out/was empty."""
+    try:
+        result = subprocess.run(
+            ["tmux", "display-message", "-p", "-t", pane_id, "#{pane_current_command}"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+        )
+    except Exception:
+        return None
+    if result.returncode != 0:
+        return None
+    command = (result.stdout or "").strip()
+    return command or None
+
+
+def _wezterm_pane_foreground(base_args: list[str], pane_id: str) -> tuple[str, str]:
+    """(status, command) from `wezterm cli list --format json`.
+
+    status is "ok" when the pane carries `foreground_process_name`,
+    "absent" when the pane was listed but the field is absent (F2 skipped),
+    and "failed" when the listing failed/timed out or the pane could not be
+    found. A failed probe must suppress, never fall through to allow.
+    """
+    try:
+        result = subprocess.run(
+            [*base_args, "list", "--format", "json"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+        )
+    except Exception:
+        return "failed", ""
+    if result.returncode != 0:
+        return "failed", ""
+    try:
+        panes = json.loads(result.stdout or "")
+    except Exception:
+        return "failed", ""
+    if not isinstance(panes, list):
+        return "failed", ""
+    wanted = str(pane_id).strip()
+    for entry in panes:
+        if not isinstance(entry, dict):
+            continue
+        entry_id = str(entry.get("pane_id", "")).strip()
+        if entry_id != wanted:
+            continue
+        if "foreground_process_name" not in entry:
+            return "absent", ""
+        return "ok", str(entry.get("foreground_process_name") or "").strip()
+    return "failed", ""
+
+
+def _pane_shell_reason(terminal: str, pane_id: str, base_args: list[str] | None = None) -> str:
+    if terminal == "wezterm":
+        status, command = _wezterm_pane_foreground(base_args or [], pane_id)
+        if status == "failed":
+            return f"pane {pane_id!r} foreground probe failed"
+        if status == "absent":
+            return ""
+        if not command:
+            return f"pane {pane_id!r} foreground probe was empty"
+    else:
+        command = _tmux_pane_current_command(pane_id)
+        if command is None:
+            return f"pane {pane_id!r} tmux foreground probe failed"
+    if command and _is_shell_command(command):
+        return f"pane {pane_id!r} foreground is a shell ({command})"
+    return ""
+
+
+def _delivery_gate_check() -> tuple[bool, str]:
+    gate = _ACTIVE_GATE
+    if gate is None:
+        return True, ""
+    try:
+        return gate()
+    except Exception as exc:
+        return False, f"delivery gate failed: {exc}"
+
+
+def _set_gate_reason(reason: str) -> None:
+    global _LAST_GATE_REASON
+    _LAST_GATE_REASON = reason
+
+
+def _confirm_caller_launch(
+    *,
+    launch_id: str,
+    caller: str,
+    pane_id: str,
+    terminal: str,
+    caller_live_id: str = "",
+) -> tuple[bool, str]:
+    from pane_registry import confirm_caller_pane
+
+    launch_id = (launch_id or "").strip()
+    pane_id = (pane_id or "").strip()
+    if not launch_id:
+        return False, "missing caller launch evidence"
+    if not pane_id:
+        return False, "missing caller pane evidence"
+    try:
+        session = confirm_caller_pane(
+            launch_id=launch_id,
+            caller_live_id=(caller_live_id or "").strip(),
+            pane_id=pane_id,
+            terminal=terminal,
+        )
+    except Exception as exc:
+        return False, f"caller launch {launch_id!r} confirmation failed: {exc}"
+    if session is None:
+        return False, (
+            f"caller launch {launch_id!r} could not be confirmed "
+            "(ended, launcher dead, gone, inactive, or pane/terminal changed)"
+        )
+    if (caller or "").strip().lower() and session.provider != (caller or "").strip().lower():
+        return False, f"caller provider {caller!r} does not match launch {launch_id!r}"
+    return True, ""
+
+
+def send_via_terminal(pane_id: str, message: str, terminal: str, session_data: dict):
     """Send message via terminal backend (tmux or wezterm)."""
     if terminal == "wezterm":
         return send_via_wezterm(pane_id, message, session_data)
@@ -184,9 +329,23 @@ def _wezterm_cli_base_args(wezterm_bin: str) -> list[str]:
     return args
 
 
-def _send_wezterm_enter(base_args: list[str], pane_id: str) -> bool:
+def _wezterm_pre_enter_check(base_args: list[str], pane_id: str):
+    shell_reason = _pane_shell_reason("wezterm", pane_id, base_args)
+    if shell_reason:
+        return False, DELIVERY_SUPPRESSED, shell_reason
+    ok, reason = _delivery_gate_check()
+    if not ok:
+        return False, DELIVERY_SUPPRESSED, reason
+    return True, None, ""
+
+
+def _send_wezterm_enter(base_args: list[str], pane_id: str):
     variants = ["Enter", "Return", "enter"]
     for variant in variants:
+        allowed, suppressed, reason = _wezterm_pre_enter_check(base_args, pane_id)
+        if not allowed:
+            _set_gate_reason(reason)
+            return suppressed
         result = subprocess.run(
             [*base_args, "send-key", "--pane-id", pane_id, "--key", variant],
             capture_output=True,
@@ -194,6 +353,10 @@ def _send_wezterm_enter(base_args: list[str], pane_id: str) -> bool:
         )
         if result.returncode == 0:
             return True
+        allowed, suppressed, reason = _wezterm_pre_enter_check(base_args, pane_id)
+        if not allowed:
+            _set_gate_reason(reason)
+            return suppressed
         result = subprocess.run(
             [*base_args, "send-key", "--pane-id", pane_id, variant],
             capture_output=True,
@@ -218,6 +381,15 @@ def send_via_wezterm(pane_id: str, message: str, session_data: dict) -> bool:
         if not payload:
             return False
 
+        shell_reason = _pane_shell_reason("wezterm", pane_id, base_args)
+        if shell_reason:
+            _set_gate_reason(shell_reason)
+            return DELIVERY_SUPPRESSED
+        ok, reason = _delivery_gate_check()
+        if not ok:
+            _set_gate_reason(reason)
+            return DELIVERY_SUPPRESSED
+
         # Preferred path: paste full content, then send an explicit Enter key event.
         # Some TUIs don't treat pasted newlines as submit.
         result = subprocess.run(
@@ -229,10 +401,17 @@ def send_via_wezterm(pane_id: str, message: str, session_data: dict) -> bool:
         _debug_log(f"wezterm send-text pane={pane_id!r} rc={result.returncode}")
         if result.returncode == 0:
             time.sleep(0.1)  # Give TUI time to process bracketed paste before Enter
-            if _send_wezterm_enter(base_args, pane_id):
+            enter_result = _send_wezterm_enter(base_args, pane_id)
+            if enter_result is DELIVERY_SUPPRESSED:
+                return DELIVERY_SUPPRESSED
+            if enter_result:
                 _debug_log(f"wezterm submit via send-key pane={pane_id!r} rc=0")
                 return True
             # Older wezterm may lack send-key; fallback to sending CR byte.
+            allowed, suppressed, reason = _wezterm_pre_enter_check(base_args, pane_id)
+            if not allowed:
+                _set_gate_reason(reason)
+                return suppressed
             submit = subprocess.run(
                 [*base_args, "send-text", "--pane-id", pane_id, "--no-paste"],
                 input=b"\r",
@@ -244,6 +423,10 @@ def send_via_wezterm(pane_id: str, message: str, session_data: dict) -> bool:
 
         # Fallback: no-paste with trailing CR for non-TUI panes.
         time.sleep(0.1)
+        allowed, suppressed, reason = _wezterm_pre_enter_check(base_args, pane_id)
+        if not allowed:
+            _set_gate_reason(reason)
+            return suppressed
         fallback = subprocess.run(
             [*base_args, "send-text", "--pane-id", pane_id, "--no-paste"],
             input=(payload + "\r").encode("utf-8"),
@@ -258,12 +441,21 @@ def send_via_wezterm(pane_id: str, message: str, session_data: dict) -> bool:
     return False
 
 
-def send_via_tmux(pane_id: str, message: str) -> bool:
+def send_via_tmux(pane_id: str, message: str):
     """Send message to tmux pane using load-buffer + paste-buffer."""
     try:
         import time
 
-        def _send_enter() -> bool:
+        def _pre_paste_check() -> str:
+            shell_reason = _pane_shell_reason("tmux", pane_id)
+            if shell_reason:
+                return shell_reason
+            ok, reason = _delivery_gate_check()
+            if not ok:
+                return reason
+            return ""
+
+        def _send_enter():
             key_variants = ("Enter", "Return", "C-m")
             max_retries = 3
             enter_delay = env_float("CCB_TMUX_ENTER_DELAY", 0.5)
@@ -272,6 +464,10 @@ def send_via_tmux(pane_id: str, message: str) -> bool:
                 if enter_delay:
                     time.sleep(enter_delay)
                 for key in key_variants:
+                    reason = _pre_paste_check()
+                    if reason:
+                        _set_gate_reason(reason)
+                        return DELIVERY_SUPPRESSED
                     key_result = subprocess.run(
                         ["tmux", "send-keys", "-t", pane_id, key],
                         capture_output=True,
@@ -283,6 +479,11 @@ def send_via_tmux(pane_id: str, message: str) -> bool:
                 if retry_delay and attempt < max_retries - 1:
                     time.sleep(retry_delay)
             return False
+
+        reason = _pre_paste_check()
+        if reason:
+            _set_gate_reason(reason)
+            return DELIVERY_SUPPRESSED
 
         # Ensure pane is not in copy mode
         try:
@@ -301,6 +502,11 @@ def send_via_tmux(pane_id: str, message: str) -> bool:
         except Exception:
             pass
 
+        reason = _pre_paste_check()
+        if reason:
+            _set_gate_reason(reason)
+            return DELIVERY_SUPPRESSED
+
         buffer_name = f"ccb-hook-{os.getpid()}-{int(time.time() * 1000)}"
         # Load message into tmux buffer
         load_result = subprocess.run(
@@ -313,6 +519,10 @@ def send_via_tmux(pane_id: str, message: str) -> bool:
         if load_result.returncode != 0:
             return False
         try:
+            reason = _pre_paste_check()
+            if reason:
+                _set_gate_reason(reason)
+                return DELIVERY_SUPPRESSED
             # Paste buffer to pane
             paste_result = subprocess.run(
                 ["tmux", "paste-buffer", "-p", "-t", pane_id, "-b", buffer_name],
@@ -324,17 +534,20 @@ def send_via_tmux(pane_id: str, message: str) -> bool:
                 # Send Enter after paste to submit automatically.
                 return _send_enter()
         finally:
-            # Clean up buffer
-            subprocess.run(
-                ["tmux", "delete-buffer", "-b", buffer_name],
-                capture_output=True,
-                timeout=2
-            )
+            # Clean up buffer; a failure here must never alter the result
+            # (especially a DELIVERY_SUPPRESSED return).
+            try:
+                subprocess.run(
+                    ["tmux", "delete-buffer", "-b", buffer_name],
+                    capture_output=True,
+                    timeout=2
+                )
+            except Exception:
+                pass
     except Exception:
         _debug_log(f"tmux exception pane={pane_id!r}")
         pass
     return False
-
 
 def find_ask_command() -> str | None:
     """Find the ask command in common locations."""
@@ -515,10 +728,22 @@ def main() -> int:
         reply_content = args.reply or ""
     done_seen = env_bool("CCB_DONE_SEEN", True)
     status = normalize_completion_status(os.environ.get("CCB_COMPLETION_STATUS", ""), done_seen=done_seen)
+
+    route_launch_id = os.environ.get("CCB_ROUTE_LAUNCH_ID", "").strip()
+    route_caller_live_id = os.environ.get("CCB_CALLER_LIVE_ID", "").strip()
+    caller_session_id = (
+        os.environ.get("CCB_CALLER_SESSION_ID")
+        or os.environ.get("CCB_CALLER_LAUNCH_ID")
+        or ""
+    ).strip()
+    direct_pane_id = os.environ.get("CCB_CALLER_PANE_ID", "").strip()
+    direct_terminal = os.environ.get("CCB_CALLER_TERMINAL", "").strip()
+
     _debug_log(
         "start "
         f"provider={provider} caller={caller} req_id={args.req_id or 'unknown'} "
-        f"status={status} done_seen={done_seen}"
+        f"status={status} done_seen={done_seen} "
+        f"route={'present' if route_launch_id else 'absent'}"
     )
     if not reply_content:
         reply_content = default_reply_for_status(status, done_seen=done_seen)
@@ -530,6 +755,10 @@ def main() -> int:
         return 1
 
     if caller == "manual":
+        return 0
+
+    def _suppress(reason: str) -> int:
+        _debug_log(f"delivery suppressed: {reason}")
         return 0
 
     # Terminal caller - construct notification message
@@ -555,35 +784,39 @@ def main() -> int:
         status=status,
     )
 
-    # Direct pane routing: when the caller's pane ID was captured at ask-time and
-    # threaded through the chain, use it directly. This is necessary because multiple
-    # Claude Code instances in the same project share one session file, so the session
-    # file lookup would route to whichever instance wrote last — not the one that asked.
-    direct_pane_id = os.environ.get("CCB_CALLER_PANE_ID", "").strip()
-    direct_terminal = os.environ.get("CCB_CALLER_TERMINAL", "").strip()
+    # Request-bound caller launch evidence: captured at ask time, or (for a
+    # routed request from an older client) the route's launch id.
+    if caller_session_id and route_launch_id and caller_session_id != route_launch_id:
+        return _suppress(
+            f"caller session id {caller_session_id!r} contradicts route launch id "
+            f"{route_launch_id!r}"
+        )
+    caller_launch_id = caller_session_id or route_launch_id
+    if not caller_launch_id:
+        return _suppress("missing caller launch evidence")
 
-    # Task 3 / Gap 5: when the request that produced this completion
-    # resolved a route, `CCB_ROUTE_LAUNCH_ID` names the launch registry
-    # scope that route's caller identity belongs to. Re-confirm, from a
-    # FRESH read of that registry, that `direct_pane_id` still names the
-    # exact live session that asked -- never trust the captured pane id on
-    # its own.
-    #
-    # Gate on ROUTED identity FIRST, independent of whether a caller pane
-    # even happens to be present: a routed request with no confirmable
-    # caller pane at all is not "no evidence to check" -- it is a routed
-    # request that cannot be confirmed, and must be suppressed exactly the
-    # same way as one whose pane was reused. It must NEVER fall through to
-    # the legacy session-file lookup below, which is itself a form of
-    # "search for somewhere else to deliver" that a routed request must
-    # never re-enter.
-    #
-    # Absent (`route_launch_id` empty -- no route was ever resolved: legacy
-    # path, email/manual caller, no inventory), this whole block is a
-    # complete no-op and delivery behaves exactly as it did before this
-    # check existed.
-    route_launch_id = os.environ.get("CCB_ROUTE_LAUNCH_ID", "").strip()
-    route_caller_live_id = os.environ.get("CCB_CALLER_LIVE_ID", "").strip()
+    from pane_registry import (
+        launch_record_ended,
+        load_registry_by_session_id,
+        _registry_owner_alive,
+    )
+
+    def _precheck_launch(launch_id: str) -> str:
+        record = load_registry_by_session_id(launch_id)
+        if record is None:
+            return f"caller launch {launch_id!r} has no readable registry record"
+        if launch_record_ended(record):
+            return f"caller launch {launch_id!r} has ended"
+        if _registry_owner_alive(record) is False:
+            return f"caller launch {launch_id!r} launcher is dead"
+        return ""
+
+    reason = _precheck_launch(caller_launch_id)
+    if reason:
+        return _suppress(reason)
+
+    # Task 3 / Gap 5 routed identity gate (unchanged semantics; the ended
+    # mark is now part of confirm_caller_pane's fresh read as well).
     if route_launch_id:
         confirmed_caller = None
         if direct_pane_id:
@@ -599,16 +832,38 @@ def main() -> int:
             except Exception:
                 confirmed_caller = None
         if confirmed_caller is None:
-            _debug_log(
-                "routed request's caller identity could not be confirmed; suppressing "
-                f"terminal delivery launch={route_launch_id!r} pane={direct_pane_id!r} "
+            return _suppress(
+                "routed request's caller identity could not be confirmed "
+                f"launch={route_launch_id!r} pane={direct_pane_id!r} "
                 f"terminal={direct_terminal!r}"
             )
-            return 0
-        # Deliver to what the fresh read says this session's pane/terminal
-        # actually are now, not to the possibly-stale captured values.
         direct_pane_id = confirmed_caller.pane_id or direct_pane_id
         direct_terminal = confirmed_caller.terminal or direct_terminal
+
+    launch_checks: list[tuple[str, str]] = [
+        (
+            caller_launch_id,
+            route_caller_live_id if caller_launch_id == route_launch_id else "",
+        )
+    ]
+    if route_launch_id and route_launch_id != caller_launch_id:
+        launch_checks.append((route_launch_id, route_caller_live_id))
+
+    def _make_gate(target_pane: str, target_terminal: str):
+        def check() -> tuple[bool, str]:
+            for launch_id, live_id in launch_checks:
+                ok, why = _confirm_caller_launch(
+                    launch_id=launch_id,
+                    caller=caller,
+                    pane_id=target_pane,
+                    terminal=target_terminal,
+                    caller_live_id=live_id,
+                )
+                if not ok:
+                    return False, why
+            return True, ""
+
+        return check
 
     pane_id = None
     terminal = "tmux"  # default
@@ -680,92 +935,64 @@ def main() -> int:
         for session_path in search_paths:
             if session_path.exists():
                 session_data = load_session_file(session_path)
-                pane_id = session_data.get("pane_id")
-                terminal = session_data.get("terminal", "tmux")
-                if pane_id:
+                if not _parse_active(session_data.get("active", True)):
+                    return _suppress(f"session file {session_path} is inactive")
+                candidate_pane = session_data.get("pane_id")
+                candidate_terminal = session_data.get("terminal", "tmux")
+                if candidate_pane:
                     # Validate: check if session's work_dir matches request's work_dir
                     session_work_dir = session_data.get("work_dir", "")
                     if work_dir and session_work_dir and not _work_dirs_compatible(str(session_work_dir), str(work_dir)):
-                        pane_id = None
-                        _debug_log(
+                        return _suppress(
                             "session mismatch "
-                            f"session={session_path} session_work_dir={session_work_dir!r} request_work_dir={work_dir!r}"
+                            f"session={session_path} session_work_dir={session_work_dir!r} "
+                            f"request_work_dir={work_dir!r}"
                         )
-                        continue
-                    _debug_log(f"routing session pane={pane_id!r} terminal={terminal} session={session_path}")
+                    file_launch = str(
+                        session_data.get("session_id") or session_data.get("ccb_session_id") or ""
+                    ).strip()
+                    if file_launch and file_launch != caller_launch_id:
+                        return _suppress(
+                            f"session file {session_path} belongs to launch {file_launch!r}, "
+                            f"not caller launch {caller_launch_id!r}"
+                        )
+                    pane_id = candidate_pane
+                    terminal = candidate_terminal
+                    _debug_log(
+                        f"routing session pane={pane_id!r} terminal={terminal} session={session_path}"
+                    )
                     break
 
     if not pane_id:
-        _debug_log("no pane found, falling back to ask --notify")
-        # No pane_id found, try ask command
-        timeout = env_float("CCB_COMPLETION_HOOK_TIMEOUT", 10.0)
-        ask_cmd = find_ask_command()
-        if not ask_cmd:
-            return 0
-        try:
-            env = os.environ.copy()
-            if caller:
-                env["CCB_CALLER"] = caller
-            # Use sys.executable to run ask command on Windows
-            if os.name == "nt":
-                result = subprocess.run(
-                    [sys.executable, ask_cmd, caller, "--notify", "--no-wrap", message],
-                    capture_output=True,
-                    text=True,
-                    timeout=timeout,
-                    env=env,
-                )
-            else:
-                result = subprocess.run(
-                    [ask_cmd, caller, "--notify", "--no-wrap", message],
-                    capture_output=True,
-                    text=True,
-                    timeout=timeout,
-                    env=env,
-                )
-            _debug_log(f"ask --notify fallback rc={result.returncode}")
-            return result.returncode
-        except Exception:
-            _debug_log("ask --notify fallback exception")
-            return 0
+        return _suppress("no confirmed caller pane; missing or unusable pane evidence")
 
-    # Send directly via terminal backend
-    terminal_ok = send_via_terminal(pane_id, message, terminal, session_data)
+    gate = _make_gate(pane_id, terminal)
+    ok, reason = gate()
+    if not ok:
+        return _suppress(reason)
+
+    global _ACTIVE_GATE, _LAST_GATE_REASON
+    _ACTIVE_GATE = gate
+    _LAST_GATE_REASON = ""
+    try:
+        terminal_ok = send_via_terminal(pane_id, message, terminal, session_data)
+    finally:
+        _ACTIVE_GATE = None
+
+    if terminal_ok is DELIVERY_SUPPRESSED:
+        return _suppress(_LAST_GATE_REASON or "delivery gate refused")
     _debug_log(f"direct terminal send pane={pane_id!r} terminal={terminal} ok={terminal_ok}")
     if terminal_ok:
         return 0
 
-    # Fallback to ask command if terminal send failed
-    timeout = env_float("CCB_COMPLETION_HOOK_TIMEOUT", 10.0)
-    ask_cmd = find_ask_command()
-    if not ask_cmd:
-        return 0
-    try:
-        env = os.environ.copy()
-        if caller:
-            env["CCB_CALLER"] = caller
-        if os.name == "nt":
-            subprocess.run(
-                [sys.executable, ask_cmd, caller, "--notify", "--no-wrap", message],
-                capture_output=True,
-                text=True,
-                timeout=timeout,
-                env=env,
-            )
-        else:
-            fallback_result = subprocess.run(
-                [ask_cmd, caller, "--notify", "--no-wrap", message],
-                capture_output=True,
-                text=True,
-                timeout=timeout,
-                env=env,
-            )
-        _debug_log(f"post-failure ask --notify rc={fallback_result.returncode if 'fallback_result' in locals() else 'n/a'}")
-    except Exception:
-        _debug_log("post-failure ask --notify exception")
-        pass
+    # Transport failure (not a refusal): no fallback to ask --notify -- it
+    # cannot guarantee the same exact destination and guards. The result
+    # remains retrievable via pend.
+    _debug_log(
+        f"terminal delivery failed pane={pane_id!r} terminal={terminal}; "
+        "not falling back to ask --notify"
+    )
     return 0
-
 
 if __name__ == "__main__":
     sys.exit(main())

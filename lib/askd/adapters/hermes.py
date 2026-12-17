@@ -363,5 +363,6 @@ class HermesAdapter(BaseProviderAdapter):
             caller_terminal=req.caller_terminal or (req.route.caller_terminal if req.route.present else ""),
             caller_live_id=req.route.caller_live_id if req.route.present else "",
             route_launch_id=req.route.launch_id if req.route.present else "",
+            caller_session_id=req.caller_session_id,
         )
         return result

@@ -303,8 +303,18 @@ def test_completion_hook_delivery_unaffected_when_no_route_was_ever_resolved(
         "argv",
         ["ccb-completion-hook", "--provider", "codex", "--caller", "claude", "--req-id", "task-1", "--reply", "Hello"],
     )
+    from pane_registry import upsert_registry
+
+    assert upsert_registry(
+        {
+            "ccb_session_id": "ai-1",
+            "work_dir": str(tmp_path),
+            "providers": {"claude": {"pane_id": "7", "terminal": "tmux"}},
+        }
+    )
     monkeypatch.setenv("CCB_CALLER_PANE_ID", "7")
     monkeypatch.setenv("CCB_CALLER_TERMINAL", "tmux")
+    monkeypatch.setenv("CCB_CALLER_SESSION_ID", "ai-1")
     monkeypatch.delenv("CCB_ROUTE_LAUNCH_ID", raising=False)
     monkeypatch.delenv("CCB_CALLER_LIVE_ID", raising=False)
 
@@ -389,6 +399,7 @@ def test_notify_completion_clears_stale_identity_env_before_next_request(
     monkeypatch.setenv("CCB_ROUTE_LAUNCH_ID", "stale-launch-from-process-env")
     monkeypatch.setenv("CCB_CALLER_LIVE_ID", "stale-caller-from-process-env")
     monkeypatch.setenv("CCB_CALLER_PANE_ID", "stale-pane-from-process-env")
+    monkeypatch.setenv("CCB_CALLER_SESSION_ID", "stale-session-from-process-env")
 
     # A request that has NO opinion on any of these (unrouted, no captured
     # caller pane) must not see the process environment's stale values.
@@ -400,6 +411,32 @@ def test_notify_completion_clears_stale_identity_env_before_next_request(
     assert "CCB_ROUTE_LAUNCH_ID" not in captured_envs[0]
     assert "CCB_CALLER_LIVE_ID" not in captured_envs[0]
     assert "CCB_CALLER_PANE_ID" not in captured_envs[0]
+    assert "CCB_CALLER_SESSION_ID" not in captured_envs[0]
+
+
+def test_notify_completion_threads_caller_session_id_to_hook_env(monkeypatch) -> None:
+    captured_envs: list[dict] = []
+
+    class _FakeCompleted:
+        returncode = 0
+        stderr = b""
+
+    def _fake_run(cmd, input=None, capture_output=None, timeout=None, env=None):
+        captured_envs.append(dict(env or {}))
+        return _FakeCompleted()
+
+    monkeypatch.setattr(completion_hook.subprocess, "run", _fake_run)
+    monkeypatch.setattr(
+        completion_hook.Path,
+        "exists",
+        lambda self: str(self).endswith("ccb-completion-hook"),
+    )
+    completion_hook.notify_completion(
+        "mswea", None, "reply", "task-1", False,
+        caller_session_id="ai-launch-1",
+    )
+    assert len(captured_envs) == 1
+    assert captured_envs[0].get("CCB_CALLER_SESSION_ID") == "ai-launch-1"
 
 
 def test_pend_codex_recovery_returns_only_marker_bearing_final(
@@ -2949,6 +2986,15 @@ def test_pend_legacy_still_runs_for_a_unique_provider_under_a_pair(monkeypatch) 
 # --- Pi caller completion delivery ------------------------------------------------
 
 def _pi_and_claude_session_files(project: Path) -> tuple[Path, Path]:
+    from pane_registry import upsert_registry
+
+    assert upsert_registry(
+        {
+            "ccb_session_id": "ai-1",
+            "work_dir": str(project),
+            "providers": {"pi": {"pane_id": "%21", "terminal": "tmux"}},
+        }
+    )
     config = project / ".ccb"
     config.mkdir(parents=True)
     pi_file = config / ".pi-session"
@@ -2979,6 +3025,7 @@ def test_completion_hook_delivers_a_pi_callers_result_to_the_pi_pane(
     monkeypatch.setattr(hook.sys.stdin, "isatty", lambda: True)
     monkeypatch.delenv("CCB_CALLER_PANE_ID", raising=False)
     monkeypatch.delenv("CCB_ROUTE_LAUNCH_ID", raising=False)
+    monkeypatch.setenv("CCB_CALLER_SESSION_ID", "ai-1")
     monkeypatch.setenv("CCB_WORK_DIR", str(project))
     monkeypatch.chdir(project)
     monkeypatch.setattr(
@@ -3013,6 +3060,7 @@ def test_pi_completion_lookup_climbs_from_a_nested_directory(
     monkeypatch.setattr(hook.sys.stdin, "isatty", lambda: True)
     monkeypatch.delenv("CCB_CALLER_PANE_ID", raising=False)
     monkeypatch.delenv("CCB_ROUTE_LAUNCH_ID", raising=False)
+    monkeypatch.setenv("CCB_CALLER_SESSION_ID", "ai-1")
     monkeypatch.delenv("CCB_WORK_DIR", raising=False)
     monkeypatch.chdir(nested)
     monkeypatch.setattr(
@@ -3039,6 +3087,7 @@ def test_pi_direct_pane_completion_uses_the_captured_pane(monkeypatch, tmp_path:
     monkeypatch.setattr(hook, "send_via_tmux", lambda pane_id, message: sent.append(pane_id) or True)
     monkeypatch.setattr(hook.sys.stdin, "isatty", lambda: True)
     monkeypatch.delenv("CCB_ROUTE_LAUNCH_ID", raising=False)
+    monkeypatch.setenv("CCB_CALLER_SESSION_ID", "ai-1")
     monkeypatch.setenv("CCB_CALLER_PANE_ID", "%21")
     monkeypatch.setenv("CCB_CALLER_TERMINAL", "tmux")
     monkeypatch.setenv("CCB_WORK_DIR", str(project))

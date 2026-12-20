@@ -2737,3 +2737,87 @@ def test_member_credential_has_no_live_fallback(monkeypatch) -> None:
     monkeypatch.setenv("CCB_LIVE_TOKEN", "secret")
 
     assert ask._member_credential() == ("", "")
+
+
+# ---------------------------------------------------------------------------
+# A2: the generated sh waiter wrapper records a killed waiter separately
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("fake_body", "expected_rc", "expected_marker"),
+    [
+        ("kill -TERM $$", 143, "waiter_stopped exit_code=143"),
+        ("exit 2", 2, "failed exit_code=2"),
+        ("exit 0", 0, None),
+    ],
+    ids=["killed-143", "exit-2", "exit-0"],
+)
+def test_generated_sh_wrapper_status_lines(
+    monkeypatch, tmp_path: Path, fake_body: str, expected_rc: int, expected_marker: str | None
+) -> None:
+    import shlex
+    import subprocess
+
+    real_popen = subprocess.Popen
+    ask = _load_ask_module()
+    context = ask._UnifiedDaemonContext(tmp_path / "askd.json", {"token": "tok"}, tmp_path)
+    task_id = f"task-rc-{expected_rc}"
+    launched: list = []
+
+    class _Proc:
+        pid = 999
+
+    def _popen(cmd, **kwargs):
+        launched.append(cmd)
+        return _Proc()
+
+    def _fake_preflight(_provider, *, route_out=None, **_kwargs):
+        if route_out is not None:
+            route_out.update(
+                live_id="s2", launch_id="ai-1", pane_id="%3", terminal="tmux",
+                session_file="/tmp/s2.json", ccb_project_id="proj-1",
+            )
+        return True
+
+    monkeypatch.setenv("CCB_CALLER", "claude")
+    monkeypatch.setattr(ask.tempfile, "gettempdir", lambda: str(tmp_path))
+    monkeypatch.setattr(ask, "make_task_id", lambda: task_id)
+    monkeypatch.setattr(ask, "_cleanup_task_logs", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(ask, "_use_unified_daemon", lambda: True)
+    monkeypatch.setattr(ask, "_resolve_unified_daemon_context", lambda: context)
+    monkeypatch.setattr(ask, "_preflight_target", _fake_preflight)
+    monkeypatch.setattr(ask, "daemon_queue_status", lambda *_args, **_kwargs: [])
+    monkeypatch.setattr(ask.subprocess, "Popen", _popen)
+
+    assert ask.main(["ask", "codex", "hello"]) == ask.EXIT_OK
+    assert launched, "the detached sh wrapper was never spawned"
+    task_dir = tmp_path / "ccb-tasks"
+    script = task_dir / f"ask-codex-{task_id}.sh"
+    status = task_dir / f"ask-codex-{task_id}.status"
+    content = script.read_text(encoding="utf-8")
+    real_ask = shlex.quote(str(Path(ask.__file__).resolve()))
+    assert f"python3 {real_ask}" in content
+
+    fake_ask = tmp_path / f"fake-ask-{expected_rc}"
+    fake_ask.write_text("#!/bin/sh\n" + fake_body + "\n", encoding="utf-8")
+    fake_ask.chmod(0o755)
+    script.write_text(
+        content.replace(f"python3 {real_ask}", shlex.quote(str(fake_ask))),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(ask.subprocess, "Popen", real_popen)
+    proc = subprocess.run(["sh", str(script)], capture_output=True, text=True, timeout=10)
+    assert proc.returncode == expected_rc
+    lines = status.read_text(encoding="utf-8").splitlines()
+    assert any(f"finished exit_code={expected_rc}" in line for line in lines)
+    if expected_rc > 128:
+        assert any(f"waiter_stopped exit_code={expected_rc}" in line for line in lines)
+        assert not any(f"failed exit_code={expected_rc}" in line for line in lines)
+    elif expected_rc != 0:
+        assert any(f"failed exit_code={expected_rc}" in line for line in lines)
+        assert not any("waiter_stopped" in line for line in lines)
+    else:
+        assert not any("failed exit_code=" in line for line in lines)
+        assert not any("waiter_stopped" in line for line in lines)

@@ -3106,3 +3106,280 @@ def test_pi_direct_pane_completion_uses_the_captured_pane(monkeypatch, tmp_path:
 
     assert hook.main() == 0
     assert sent == ["%21"]
+
+
+# ---------------------------------------------------------------------------
+# A2: killed waiter is not a failed provider
+# ---------------------------------------------------------------------------
+
+
+def _wait_stopped_status(tmp_path: Path) -> Path:
+    status = tmp_path / "wait-stopped.status"
+    status.write_text(
+        "2026-12-20T19:41:31 spawned pid=1318465\n"
+        "2026-12-20T19:41:31+0000 running pid=1318465\n"
+        "2026-12-20T19:45:06+0000 finished exit_code=143\n"
+        "2026-12-20T19:45:06+0000 waiter_stopped exit_code=143\n",
+        encoding="utf-8",
+    )
+    return status
+
+
+def _wait_stopped_receipt(tmp_path: Path, **extra) -> dict:
+    status = _wait_stopped_status(tmp_path)
+    log = tmp_path / "wait-stopped.log"
+    log.write_text("partial\n", encoding="utf-8")
+    receipt = {
+        "task_id": "20261220-194506-000-1318465",
+        "provider": "pi",
+        "status_file": str(status),
+        "log_file": str(log),
+    }
+    receipt.update(extra)
+    return receipt
+
+
+def test_pend_wait_stopped_state_and_receipt_when_nothing_saved(tmp_path: Path, monkeypatch, capsys) -> None:
+    pend = _load_pend_module()
+    receipt = _wait_stopped_receipt(tmp_path)
+    monkeypatch.setattr(pend, "_recover_provider_reply", lambda _r: None)
+    monkeypatch.setattr(pend, "read_peer_reply", lambda _r: "")
+    monkeypatch.setattr(pend, "read_server_result", lambda _r: "")
+    monkeypatch.setattr(pend, "read_server_result_status", lambda _r: "")
+
+    assert pend._saved_pend_status(receipt) == "wait-stopped"
+    assert pend.classify_receipt_state(receipt) == "wait-stopped"
+    assert pend._receipt_has_completed_reply(receipt) is False
+
+    rc = pend._show_receipt(receipt)
+    captured = capsys.readouterr()
+    assert rc == pend.EXIT_NO_REPLY
+    assert captured.out == ""
+    assert (
+        "[WAIT-STOPPED] task=20261220-194506-000-1318465 provider=pi "
+        "the waiting process ended; the provider may still be working"
+    ) in captured.err
+
+
+def test_pend_saved_result_wins_over_wait_stopped(tmp_path: Path, monkeypatch, capsys) -> None:
+    pend = _load_pend_module()
+    receipt = _wait_stopped_receipt(tmp_path)
+    result_path = Path(receipt["log_file"]).with_suffix(".result")
+    result_path.write_text(
+        json.dumps({"reply": "saved answer", "status": "completed"}), encoding="utf-8"
+    )
+    monkeypatch.setattr(pend, "_recover_provider_reply", lambda _r: None)
+
+    assert pend._saved_pend_status(receipt) == "completed"
+    assert pend.classify_receipt_state(receipt) == "completed"
+    assert pend._receipt_has_completed_reply(receipt) is True
+
+    rc = pend._show_receipt(receipt)
+    captured = capsys.readouterr()
+    assert rc == pend.EXIT_OK
+    assert captured.out.strip() == "saved answer"
+    assert "[WAIT-STOPPED]" not in captured.err
+
+
+@pytest.mark.parametrize(
+    ("saved_status", "expected"),
+    [("incomplete", "incomplete"), ("cancelled", "cancelled"), ("failed", "failed")],
+)
+def test_pend_saved_nonfinal_results_win_over_wait_stopped(
+    tmp_path: Path, monkeypatch, saved_status: str, expected: str
+) -> None:
+    pend = _load_pend_module()
+    receipt = _wait_stopped_receipt(tmp_path)
+    monkeypatch.setattr(pend, "read_peer_reply", lambda _r: "")
+    monkeypatch.setattr(pend, "read_server_result", lambda _r: "")
+    monkeypatch.setattr(pend, "read_server_result_status", lambda _r: saved_status)
+
+    assert pend._saved_pend_status(receipt) == expected
+    assert pend.classify_receipt_state(receipt) != "wait-stopped"
+    expected_recovered = "recovered-late" if saved_status == "incomplete" else "completed"
+    assert pend._saved_pend_status(receipt, recovered="late answer") == expected_recovered
+
+
+def test_pend_peer_reply_wins_over_wait_stopped(tmp_path: Path, monkeypatch, capsys) -> None:
+    pend = _load_pend_module()
+    reply = tmp_path / "wait-stopped.reply"
+    reply.write_text("peer answer", encoding="utf-8")
+    receipt = _wait_stopped_receipt(
+        tmp_path,
+        provider="peer-codex",
+        reply_expected=True,
+        peer_reply_file=str(reply),
+    )
+    monkeypatch.setattr(pend, "_recover_provider_reply", lambda _r: None)
+
+    assert pend._saved_pend_status(receipt) == "completed"
+    assert pend.classify_receipt_state(receipt) == "completed"
+    assert pend._receipt_has_completed_reply(receipt) is True
+    rc = pend._show_receipt(receipt)
+    captured = capsys.readouterr()
+    assert rc == pend.EXIT_OK
+    assert "peer answer" in captured.out
+    assert "[WAIT-STOPPED]" not in captured.err
+
+
+def test_pend_recovered_reply_wins_over_wait_stopped(tmp_path: Path, monkeypatch, capsys) -> None:
+    pend = _load_pend_module()
+    receipt = _wait_stopped_receipt(tmp_path)
+    monkeypatch.setattr(pend, "_recover_provider_reply", lambda _r: "recovered answer")
+
+    assert pend._saved_pend_status(receipt, recovered="recovered answer") == "completed"
+    rc = pend._show_receipt(receipt)
+    captured = capsys.readouterr()
+    assert rc == pend.EXIT_OK
+    assert captured.out.strip() == "recovered answer"
+    assert "[WAIT-STOPPED]" not in captured.err
+
+
+def test_pend_nonzero_non_signal_exit_is_still_failed(tmp_path: Path, monkeypatch) -> None:
+    pend = _load_pend_module()
+    receipt = _wait_stopped_receipt(tmp_path)
+    Path(receipt["status_file"]).write_text(
+        "2026-12-20T19:41:31 spawned pid=1318465\n"
+        "2026-12-20T19:45:06+0000 finished exit_code=2\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(pend, "read_peer_reply", lambda _r: "")
+    monkeypatch.setattr(pend, "read_server_result", lambda _r: "")
+    monkeypatch.setattr(pend, "read_server_result_status", lambda _r: "")
+
+    assert pend._saved_pend_status(receipt) == "failed"
+    assert pend.classify_receipt_state(receipt) != "wait-stopped"
+
+
+# ---------------------------------------------------------------------------
+# Fix round 1 F2: counted retrieval keeps a recoverable exit-143 receipt
+# ---------------------------------------------------------------------------
+
+
+def _wait_stopped_143_receipt(tmp_path: Path, task_id: str, provider: str) -> dict:
+    status = tmp_path / f"{task_id}.status"
+    log = tmp_path / f"{task_id}.log"
+    status.write_text(
+        "2026-12-20T19:41:31 spawned pid=1318465\n"
+        "2026-12-20T19:45:06+0000 finished exit_code=143\n"
+        "2026-12-20T19:45:06+0000 waiter_stopped exit_code=143\n",
+        encoding="utf-8",
+    )
+    log.write_text("partial\n", encoding="utf-8")
+    receipt = _receipt(
+        task_id,
+        provider,
+        session="ccb-1",
+        pane="2",
+        project="p",
+        submitted="2026-12-20T19:45:06Z",
+    )
+    receipt.update({"status_file": str(status), "log_file": str(log)})
+    return receipt
+
+
+def test_f2_overlay_count_lists_recoverable_143_and_omits_unrecoverable_once(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    pend = _load_pend_module()
+    good_id = "20261220-194506-001-1"
+    bad_id = "20261220-194506-002-1"
+    good = _wait_stopped_143_receipt(tmp_path, good_id, "codex")
+    bad = _wait_stopped_143_receipt(tmp_path, bad_id, "codex")
+    reader = _ExchangeReader([])
+    _bind_overlay(pend, monkeypatch, reader)
+    monkeypatch.setattr(
+        pend,
+        "iter_receipts",
+        lambda: [(Path("good.json"), good), (Path("bad.json"), bad)],
+    )
+    calls: dict[str, int] = {}
+
+    def recover(receipt):
+        task_id = str(receipt.get("task_id") or "")
+        calls[task_id] = calls.get(task_id, 0) + 1
+        return "recovered 143 reply" if task_id == good_id else None
+
+    monkeypatch.setattr(pend, "_recover_provider_reply", recover)
+
+    rc = pend.main(["pend", "peer", "2"])
+
+    captured = capsys.readouterr()
+    assert rc == pend.EXIT_OK
+    assert good_id in captured.out
+    assert "recovered 143 reply" in captured.out
+    assert bad_id not in captured.out
+    assert calls == {good_id: 1, bad_id: 1}
+
+
+def test_f2_provider_count_lists_recoverable_143_and_omits_unrecoverable_once(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    pend = _load_pend_module()
+    good_id = "20261220-194506-003-1"
+    bad_id = "20261220-194506-004-1"
+    good = _wait_stopped_143_receipt(tmp_path, good_id, "pi")
+    bad = _wait_stopped_143_receipt(tmp_path, bad_id, "pi")
+    monkeypatch.setattr(pend, "_current_session_context", lambda: ("p", "ccb-1", "claude"))
+    monkeypatch.setattr(
+        pend,
+        "_current_tab_registry",
+        lambda project, session: {
+            "ccb_project_id": project,
+            "ccb_session_id": session,
+            "work_dir": str(tmp_path),
+        },
+    )
+    monkeypatch.setattr(
+        pend,
+        "iter_receipts",
+        lambda: [(Path("good.json"), good), (Path("bad.json"), bad)],
+    )
+    calls: dict[str, int] = {}
+
+    def recover(receipt):
+        task_id = str(receipt.get("task_id") or "")
+        calls[task_id] = calls.get(task_id, 0) + 1
+        return "recovered 143 reply" if task_id == good_id else None
+
+    monkeypatch.setattr(pend, "_recover_provider_reply", recover)
+
+    rc = pend.main(["pend", "pi", "2"])
+
+    captured = capsys.readouterr()
+    assert rc == pend.EXIT_OK
+    assert good_id in captured.out
+    assert "recovered 143 reply" in captured.out
+    assert bad_id not in captured.out
+    assert calls == {good_id: 1, bad_id: 1}
+
+
+def test_f2_overlay_recoverable_143_state_reads_completed(tmp_path: Path, monkeypatch) -> None:
+    pend = _load_pend_module()
+    good_id = "20261220-194506-005-1"
+    bad_id = "20261220-194506-006-1"
+    good = _wait_stopped_143_receipt(tmp_path, good_id, "codex")
+    bad = _wait_stopped_143_receipt(tmp_path, bad_id, "codex")
+    calls: dict[str, int] = {}
+
+    def recover(receipt):
+        task_id = str(receipt.get("task_id") or "")
+        calls[task_id] = calls.get(task_id, 0) + 1
+        return "recovered 143 reply" if task_id == good_id else None
+
+    monkeypatch.setattr(pend, "_recover_provider_reply", recover)
+    cache: dict = {}
+
+    items = pend._overlay_items(
+        "p",
+        "ccb-1",
+        "codex",
+        [(Path("good.json"), good), (Path("bad.json"), bad)],
+        requested=2,
+        explicit_count=True,
+        recovery_cache=cache,
+    )
+
+    assert [item.receipt["task_id"] for item in items] == [good_id]
+    assert items[0].state == pend.RECEIPT_COMPLETED
+    assert calls == {good_id: 1, bad_id: 1}

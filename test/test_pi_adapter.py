@@ -17,7 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 
 from askd.adapters.base import ProviderRequest, QueuedTask
 from askd.adapters.pi import PiAdapter
-from pi_comm import PiState, load_session
+from pi_comm import PiState
 
 FIXTURES = Path(__file__).parent / "fixtures" / "pi"
 
@@ -95,8 +95,11 @@ class FakeBackend:
     def __init__(self):
         self.sent = []
 
-    def is_alive(self, _pane):
+    def is_alive(self, _pane) -> bool:
         return True
+
+    def pane_liveness(self, _pane) -> str:
+        return "alive"
 
     def find_pane_by_title_marker(self, _marker, _cwd):
         return "%12"
@@ -671,7 +674,7 @@ def test_raw_continuation_clears_parked_deadline(monkeypatch, tmp_path: Path):
         ]
         session_path.write_text("".join(json.dumps(row) + "\n" for row in rows))
 
-    def is_alive(_pane):
+    def pane_liveness(_pane):
         nonlocal alive_calls
         alive_calls += 1
         if alive_calls == 2:
@@ -680,10 +683,11 @@ def test_raw_continuation_clears_parked_deadline(monkeypatch, tmp_path: Path):
                     "type": "message", "id": "continue1", "parentId": "abort1",
                     "message": {"role": "user", "content": [{"type": "text", "text": "continue"}]},
                 }) + "\n")
-        return True
+        return "alive"
 
     backend.send_text = send
-    backend.is_alive = is_alive
+    backend.pane_liveness = pane_liveness
+    monkeypatch.setenv("CCB_CASKD_PANE_CHECK_INTERVAL", "0")
     _script_states(monkeypatch, [READY])
     monkeypatch.setattr("askd.adapters.pi._load_destination", lambda _req: (tmp_path / ".pi-session", binding, ""))
     monkeypatch.setattr("askd.adapters.pi._check_pane", lambda *_args: (backend, ""))
@@ -857,7 +861,6 @@ def test_confirmation_refuses_a_second_read_that_is_not_ready(monkeypatch, tmp_p
 def test_resumed_session_anchor_is_tracked_without_rewriting_binding(monkeypatch, tmp_path: Path):
     source = FIXTURES / "s11_resumed_session.jsonl"
     rows = [json.loads(line) for line in source.read_text(encoding="utf-8").splitlines()]
-    session_id = rows[0]["id"]
     req_id = "20261105-011341-925-1992986"
     start_dir = tmp_path / "subdir"
     start_dir.mkdir()
@@ -1218,16 +1221,17 @@ def test_retrying_turn_delivers_the_later_reply(monkeypatch, tmp_path: Path):
     )
     alive = {"calls": 0}
 
-    def is_alive(_pane):
+    def pane_liveness(_pane):
         alive["calls"] += 1
         if alive["calls"] == 2:
             _write_session(session_path, tmp_path, session_id, [
                 _anchor_row(req_id), _error_session_row("err1", "user1"), _retry_edit_row("edit1", "err1", "err1"),
                 _done_session_row("final1", "edit1", req_id),
             ])
-        return True
+        return "alive"
 
-    backend.is_alive = is_alive
+    backend.pane_liveness = pane_liveness
+    monkeypatch.setenv("CCB_CASKD_PANE_CHECK_INTERVAL", "0")
     _Clock(monkeypatch, [0.0, 0.0, 0.0, 0.5])
 
     result = adapter.handle_task(_task(tmp_path, req_id))
@@ -1313,16 +1317,17 @@ def test_retry_edit_within_grace_keeps_waiting_and_completes(monkeypatch, tmp_pa
     )
     alive = {"calls": 0}
 
-    def is_alive(_pane):
+    def pane_liveness(_pane):
         alive["calls"] += 1
         if alive["calls"] == 2:
             _write_session(session_path, tmp_path, session_id, [
                 _anchor_row(req_id), _error_session_row("err1", "user1"), _retry_edit_row("edit1", "err1", "err1"),
                 _done_session_row("final1", "edit1", req_id),
             ])
-        return True
+        return "alive"
 
-    backend.is_alive = is_alive
+    backend.pane_liveness = pane_liveness
+    monkeypatch.setenv("CCB_CASKD_PANE_CHECK_INTERVAL", "0")
     _Clock(monkeypatch, [0.0, 0.0, 0.0, 9.0])
 
     result = adapter.handle_task(_task(tmp_path, req_id))
@@ -1343,16 +1348,17 @@ def test_errored_grace_restarts_for_a_later_failed_retry(monkeypatch, tmp_path: 
     )
     alive = {"calls": 0}
 
-    def is_alive(_pane):
+    def pane_liveness(_pane):
         alive["calls"] += 1
         if alive["calls"] == 2:
             _write_session(session_path, tmp_path, session_id, [
                 _anchor_row(req_id), _error_session_row("err1", "user1"), _retry_edit_row("edit1", "err1", "err1"),
                 _error_session_row("err2", "edit1"),
             ])
-        return True
+        return "alive"
 
-    backend.is_alive = is_alive
+    backend.pane_liveness = pane_liveness
+    monkeypatch.setenv("CCB_CASKD_PANE_CHECK_INTERVAL", "0")
     clock = _Clock(monkeypatch, [0.0, 0.0, 0.0, 5.0, 12.0, 15.1])
 
     result = adapter.handle_task(_task(tmp_path, req_id))
@@ -1384,7 +1390,7 @@ def test_custom_message_flush_before_retry_edit_still_delivers_the_reply(monkeyp
     )
     alive = {"calls": 0}
 
-    def is_alive(_pane):
+    def pane_liveness(_pane):
         alive["calls"] += 1
         if alive["calls"] == 2:
             _write_session(session_path, tmp_path, session_id, [
@@ -1398,9 +1404,10 @@ def test_custom_message_flush_before_retry_edit_still_delivers_the_reply(monkeyp
                 _retry_edit_row("edit1", "custom1", "err1"),
                 _done_session_row("final1", "edit1", req_id),
             ])
-        return True
+        return "alive"
 
-    backend.is_alive = is_alive
+    backend.pane_liveness = pane_liveness
+    monkeypatch.setenv("CCB_CASKD_PANE_CHECK_INTERVAL", "0")
     _Clock(monkeypatch, [0.0, 0.0, 0.0, 1.0, 2.0])
 
     result = adapter.handle_task(_task(tmp_path, req_id))
@@ -1839,3 +1846,485 @@ def test_post_injection_cancel_without_a_reply_ends_at_the_adapter_deadline(monk
     assert result.exit_code == 2 and result.status == "incomplete"
     assert result.reply == "Pi request timed out before a terminal CCB_DONE was observed."
     assert len(backend.sent) == 1
+
+
+# ---------------------------------------------------------------------------
+# Gap 4: one bad read must not end a working Pi request (brief A1/A3)
+# ---------------------------------------------------------------------------
+
+
+def _gap4_clock(monkeypatch, step: float = 0.5):
+    ticks = count(0.0, step)
+    monkeypatch.setattr("askd.adapters.pi.time.monotonic", lambda: float(next(ticks)))
+
+
+def _gap4_busy_setup(monkeypatch, tmp_path: Path, *, fault: str = "control", interval: str = "0"):
+    rid = "20261220-000000-000-1"
+    sid = "8a18f4e0-1b8f-4d3b-8588-c741a703bc75"
+    session_dir = tmp_path / "sessions"
+    session_dir.mkdir()
+    binding = _binding(tmp_path, session_dir, sid)
+    backend = FakeBackend()
+    state = {"poll": 0}
+
+    def send(pane, text):
+        backend.sent.append((pane, text))
+        if fault == "read_error_same_metadata":
+            # The file is already complete and stays byte-for-byte unchanged across polls:
+            # only a cache that does NOT keep the transient error can read it again.
+            _write_completed_session(session_dir, tmp_path, sid, rid)
+        else:
+            _write_anchor_session(session_dir, tmp_path, sid, rid)
+
+    backend.send_text = send
+
+    def sleep(_seconds):
+        if backend.sent:
+            state["poll"] += 1
+            if fault != "read_error_same_metadata" and state["poll"] == 6:
+                _write_completed_session(session_dir, tmp_path, sid, rid)
+
+    monkeypatch.setattr("askd.adapters.pi.time.sleep", sleep)
+    monkeypatch.setenv("CCB_CASKD_PANE_CHECK_INTERVAL", interval)
+    if fault == "gone_once":
+        backend.pane_liveness = lambda _pane: "gone" if state["poll"] == 3 else "alive"
+        # The old bare is_alive path would fail on this poll; the new probe path must not.
+        backend.is_alive = lambda _pane: state["poll"] != 3
+    elif fault == "raises_once":
+        def flaky_liveness(_pane):
+            if state["poll"] == 3:
+                raise RuntimeError("transient listing error")
+            return "alive"
+
+        def flaky_is_alive(_pane):
+            if state["poll"] == 3:
+                raise RuntimeError("transient is_alive error")
+            return True
+
+        backend.pane_liveness = flaky_liveness
+        backend.is_alive = flaky_is_alive
+    elif fault == "stat_error_once":
+        import askd.adapters.pi as adapter_module
+        from pi_comm import PiSessionError
+
+        real = adapter_module.load_candidate_sessions
+
+        def flaky_stat(*args, **kwargs):
+            if state["poll"] == 3:
+                raise PiSessionError("unavailable", "Cannot stat Pi session file: transient")
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(adapter_module, "load_candidate_sessions", flaky_stat)
+    elif fault == "read_error_same_metadata":
+        import pi_comm
+
+        real_load = pi_comm._load_session_path
+        raised = {"done": False}
+
+        def flaky_read(path, session_id):
+            if backend.sent and not raised["done"]:
+                raised["done"] = True
+                raise pi_comm.PiSessionError("unavailable", "Cannot read Pi session file: transient")
+            return real_load(path, session_id)
+
+        monkeypatch.setattr(pi_comm, "_load_session_path", flaky_read)
+
+    monkeypatch.setattr("askd.adapters.pi._read_pi_state", lambda *_a, **_k: BUSY if backend.sent else READY)
+    monkeypatch.setattr("askd.adapters.pi._confirm_pi_ready", lambda *_a, **_k: BUSY if backend.sent else READY)
+    monkeypatch.setattr("askd.adapters.pi._load_destination", lambda _r: (tmp_path / ".pi-session", binding, ""))
+    monkeypatch.setattr("askd.adapters.pi._check_pane", lambda *_a: (backend, ""))
+    _gap4_clock(monkeypatch, 0.5)
+    adapter = PiAdapter()
+    monkeypatch.setattr(adapter, "_finish", lambda _t, r, **_k: r)
+    return adapter, backend, _task(tmp_path, rid, timeout_s=3600.0)
+
+
+@pytest.mark.parametrize(
+    "fault",
+    ["control", "gone_once", "raises_once", "stat_error_once", "read_error_same_metadata"],
+)
+def test_gap4_one_bad_read_does_not_end_a_working_pi_request(monkeypatch, tmp_path: Path, fault: str):
+    adapter, backend, task = _gap4_busy_setup(monkeypatch, tmp_path, fault=fault)
+    result = adapter.handle_task(task)
+    assert result.status == "completed", result.reply
+    assert result.exit_code == 0
+    assert len(backend.sent) == 1
+
+
+def test_gap4_persistent_gone_still_ends_as_today(monkeypatch, tmp_path: Path):
+    adapter, backend, task = _gap4_busy_setup(monkeypatch, tmp_path, interval="0")
+    backend.pane_liveness = lambda _pane: "gone"
+    result = adapter.handle_task(task)
+    assert result.status == "incomplete"
+    assert result.exit_code == 2
+    assert result.reply == "Pi pane died during the request."
+
+
+def test_gap4_unavailable_errors_over_ten_seconds_still_fail(monkeypatch, tmp_path: Path):
+    adapter, backend, task = _gap4_busy_setup(monkeypatch, tmp_path, interval="0")
+    import askd.adapters.pi as adapter_module
+    from pi_comm import PiSessionError
+
+    calls = {"n": 0}
+
+    def always_unavailable(*_args, **_kwargs):
+        if backend.sent:
+            calls["n"] += 1
+            raise PiSessionError("unavailable", "Cannot stat Pi session file: persistent")
+        return (), None, "", ()
+
+    monkeypatch.setattr(adapter_module, "_find_request_session", always_unavailable)
+    result = adapter.handle_task(task)
+    assert result.status == "failed"
+    assert result.exit_code == 1
+    assert result.reply.startswith("Pi session unavailable:")
+    # It retried for the 10 s grace instead of failing on the first transient read.
+    assert calls["n"] >= 2
+
+
+def test_gap4_incompatible_error_still_fails_at_once(monkeypatch, tmp_path: Path):
+    adapter, backend, task = _gap4_busy_setup(monkeypatch, tmp_path, interval="0")
+    import askd.adapters.pi as adapter_module
+    from pi_comm import PiSessionError
+    calls = {"n": 0}
+
+    def incompatible(*_args, **_kwargs):
+        calls["n"] += 1
+        raise PiSessionError("incompatible", "Invalid Pi session row")
+
+    monkeypatch.setattr(adapter_module, "_find_request_session", incompatible)
+    result = adapter.handle_task(task)
+    assert result.status == "failed"
+    assert result.exit_code == 1
+    assert result.reply == "Pi session incompatible: Invalid Pi session row"
+    # Pre-send resolution also reads the session once: after the send, fail on the first poll.
+    assert calls["n"] <= 2
+
+
+def test_gap4_cap_still_fires_while_reads_are_failing(monkeypatch, tmp_path: Path):
+    rid = "20261220-000000-000-2"
+    sid = "8a18f4e0-1b8f-4d3b-8588-c741a703bc75"
+    session_dir = tmp_path / "sessions"
+    session_dir.mkdir()
+    binding = _binding(tmp_path, session_dir, sid)
+    backend = FakeBackend()
+
+    def send(pane, text):
+        backend.sent.append((pane, text))
+        _write_anchor_session(session_dir, tmp_path, sid, rid)
+
+    backend.send_text = send
+    monkeypatch.setattr("askd.adapters.pi.time.sleep", lambda _seconds: None)
+    monkeypatch.setenv("CCB_CASKD_PANE_CHECK_INTERVAL", "0")
+    monkeypatch.setattr("askd.adapters.pi._read_pi_state", lambda *_a, **_k: BUSY if backend.sent else READY)
+    monkeypatch.setattr("askd.adapters.pi._confirm_pi_ready", lambda *_a, **_k: BUSY if backend.sent else READY)
+    monkeypatch.setattr("askd.adapters.pi._load_destination", lambda _r: (tmp_path / ".pi-session", binding, ""))
+    monkeypatch.setattr("askd.adapters.pi._check_pane", lambda *_a: (backend, ""))
+    import askd.adapters.pi as adapter_module
+    from pi_comm import PiSessionError
+
+    real = adapter_module._find_request_session
+    anchored = {"seen": False}
+
+    def mostly_unavailable(*args, **kwargs):
+        if anchored["seen"]:
+            raise PiSessionError("unavailable", "Cannot stat Pi session file: transient")
+        out = real(*args, **kwargs)
+        if out[1] is not None:
+            anchored["seen"] = True
+        return out
+
+    monkeypatch.setattr(adapter_module, "_find_request_session", mostly_unavailable)
+    _gap4_clock(monkeypatch, 0.05)
+    adapter = PiAdapter()
+    monkeypatch.setattr(adapter, "_finish", lambda _t, r, **_k: r)
+    req = ProviderRequest(
+        client_id="test", work_dir=str(tmp_path), timeout_s=10.0, quiet=True,
+        timeout_explicit=False, idle_timeout_s=1000.0, max_wait_s=6.0,
+        message="do it", caller="claude",
+    )
+    task = QueuedTask(request=req, created_ms=0, req_id=rid, done_event=threading.Event())
+    result = adapter.handle_task(task)
+    assert result.status == "incomplete", (result.reply, result.exit_code)
+    assert result.exit_code == 2
+    assert "CCB stopped waiting; Pi was still working when last checked." in result.reply
+
+
+def test_pi_cap_without_a_busy_last_read_has_no_still_working_sentence(monkeypatch, tmp_path: Path):
+    rid = "20261220-000000-000-3"
+    sid = "8a18f4e0-1b8f-4d3b-8588-c741a703bc75"
+    session_dir = tmp_path / "sessions"
+    session_dir.mkdir()
+    binding = _binding(tmp_path, session_dir, sid)
+    backend = FakeBackend()
+
+    def send(pane, text):
+        backend.sent.append((pane, text))
+        _write_anchor_session(session_dir, tmp_path, sid, rid)
+
+    backend.send_text = send
+    monkeypatch.setattr("askd.adapters.pi.time.sleep", lambda _seconds: None)
+    monkeypatch.setattr("askd.adapters.pi._read_pi_state", lambda *_a, **_k: READY)
+    monkeypatch.setattr("askd.adapters.pi._confirm_pi_ready", lambda *_a, **_k: READY)
+    monkeypatch.setattr("askd.adapters.pi._load_destination", lambda _r: (tmp_path / ".pi-session", binding, ""))
+    monkeypatch.setattr("askd.adapters.pi._check_pane", lambda *_a: (backend, ""))
+    _gap4_clock(monkeypatch, 0.05)
+    adapter = PiAdapter()
+    monkeypatch.setattr(adapter, "_finish", lambda _t, r, **_k: r)
+    req = ProviderRequest(
+        client_id="test", work_dir=str(tmp_path), timeout_s=10.0, quiet=True,
+        timeout_explicit=False, idle_timeout_s=1000.0, max_wait_s=6.0,
+        message="do it", caller="claude",
+    )
+    task = QueuedTask(request=req, created_ms=0, req_id=rid, done_event=threading.Event())
+    result = adapter.handle_task(task)
+    assert result.status == "incomplete", (result.reply, result.exit_code)
+    assert result.reply == "Pi request reached its maximum wait without a terminal CCB_DONE."
+
+
+# ---------------------------------------------------------------------------
+# Fix round 1: F1 (unavailable polls keep busy activity / break retry idle)
+# and F3 (open dialog past anchor deadline with unavailable reads sleeps).
+# ---------------------------------------------------------------------------
+
+
+def test_f1_busy_pi_with_unavailable_reads_across_idle_budget_then_good_completes(monkeypatch, tmp_path: Path):
+    rid = "20261220-000000-010-1"
+    sid = "8a18f4e0-1b8f-4d3b-8588-c741a703bc75"
+    session_dir = tmp_path / "sessions"
+    session_dir.mkdir()
+    binding = _binding(tmp_path, session_dir, sid)
+    backend = FakeBackend()
+
+    def send(pane, text):
+        backend.sent.append((pane, text))
+        _write_anchor_session(session_dir, tmp_path, sid, rid)
+
+    backend.send_text = send
+    monkeypatch.setattr("askd.adapters.pi.time.sleep", lambda _seconds: None)
+    monkeypatch.setenv("CCB_CASKD_PANE_CHECK_INTERVAL", "0")
+    monkeypatch.setattr("askd.adapters.pi._read_pi_state", lambda *_a, **_k: BUSY if backend.sent else READY)
+    monkeypatch.setattr("askd.adapters.pi._confirm_pi_ready", lambda *_a, **_k: BUSY if backend.sent else READY)
+    monkeypatch.setattr("askd.adapters.pi._load_destination", lambda _r: (tmp_path / ".pi-session", binding, ""))
+    monkeypatch.setattr("askd.adapters.pi._check_pane", lambda *_a: (backend, ""))
+    import askd.adapters.pi as adapter_module
+    from pi_comm import PiSessionError
+
+    real = adapter_module._find_request_session
+    calls = {"n": 0}
+
+    def flaky(*args, **kwargs):
+        if backend.sent:
+            calls["n"] += 1
+            if 2 <= calls["n"] <= 8:
+                raise PiSessionError("unavailable", "Cannot stat Pi session file: transient")
+            if calls["n"] == 9:
+                _write_completed_session(session_dir, tmp_path, sid, rid)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(adapter_module, "_find_request_session", flaky)
+    _gap4_clock(monkeypatch, 0.1)
+    adapter = PiAdapter()
+    monkeypatch.setattr(adapter, "_finish", lambda _t, r, **_k: r)
+    req = ProviderRequest(
+        client_id="test", work_dir=str(tmp_path), timeout_s=10.0, quiet=True,
+        timeout_explicit=False, idle_timeout_s=0.5, max_wait_s=100000.0,
+        message="do it", caller="claude",
+    )
+    task = QueuedTask(request=req, created_ms=0, req_id=rid, done_event=threading.Event())
+
+    result = adapter.handle_task(task)
+
+    assert result.status == "completed", result.reply
+    assert result.exit_code == 0
+
+
+def test_f1_retrying_request_with_unavailable_reads_between_idle_readings_does_not_end_at_30s(
+    monkeypatch, tmp_path: Path
+):
+    sid = "8a18f4e0-1b8f-4d3b-8588-c741a703bc75"
+    session_dir = tmp_path / "sessions"
+    session_dir.mkdir()
+    session_path = session_dir / f"2026-11-06T18-00-00.000Z_{sid}.jsonl"
+    req_id = "retry-unavailable-gap"
+    backend = FakeBackend()
+    adapter = _adapt_with_session(
+        monkeypatch, tmp_path, sid, session_path, backend,
+        [_anchor_row(req_id), _error_session_row("err1", "user1"), _retry_edit_row("edit1", "err1", "err1")],
+    )
+    import askd.adapters.pi as adapter_module
+    from pi_comm import PiSessionError
+
+    real = adapter_module._find_request_session
+    calls = {"n": 0}
+
+    def flaky(*args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise PiSessionError("unavailable", "Cannot stat Pi session file: transient")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(adapter_module, "_find_request_session", flaky)
+    clock = _Clock(monkeypatch, [0.0, 0.0, 0.0, 10.0, 20.0, 45.0, 51.0])
+
+    result = adapter.handle_task(_task(tmp_path, req_id))
+
+    assert result.exit_code == 2
+    assert result.reply == "Pi retry stopped before a reply"
+    assert clock.now == 51.0
+
+
+def _f3_setup(monkeypatch, tmp_path: Path, *, timeout_s: float):
+    rid = "20261220-000000-020-1"
+    sid = "8a18f4e0-1b8f-4d3b-8588-c741a703bc75"
+    session_dir = tmp_path / "sessions"
+    session_dir.mkdir()
+    binding = _binding(tmp_path, session_dir, sid)
+    backend = FakeBackend()
+
+    def send(pane, text):
+        backend.sent.append((pane, text))
+
+    backend.send_text = send
+    monkeypatch.setattr("askd.adapters.pi.time.sleep", lambda _seconds: None)
+    monkeypatch.setenv("CCB_CASKD_PANE_CHECK_INTERVAL", "0")
+    monkeypatch.setattr("askd.adapters.pi._read_pi_state", lambda *_a, **_k: PROMPT if backend.sent else READY)
+    monkeypatch.setattr("askd.adapters.pi._confirm_pi_ready", lambda *_a, **_k: PROMPT if backend.sent else READY)
+    monkeypatch.setattr("askd.adapters.pi._load_destination", lambda _r: (tmp_path / ".pi-session", binding, ""))
+    monkeypatch.setattr("askd.adapters.pi._check_pane", lambda *_a: (backend, ""))
+
+    class _PostSendClock:
+        def __init__(self) -> None:
+            self.last = 0.0
+            self._started = False
+
+        def __call__(self) -> float:
+            if not backend.sent:
+                return 0.0
+            if not self._started:
+                self._started = True
+                self.last = 0.0
+                return 0.0
+            self.last += 1.0
+            return self.last
+
+    clock = _PostSendClock()
+    monkeypatch.setattr("askd.adapters.pi.time.monotonic", clock)
+    import askd.adapters.pi as adapter_module
+    from pi_comm import PiSessionError
+
+    real = adapter_module._find_request_session
+    stats = {"lookups_after_deadline": 0, "sleeps_after_deadline": 0, "calls": 0}
+
+    def flaky(*args, **kwargs):
+        if backend.sent:
+            stats["calls"] += 1
+            if stats["calls"] >= 11:
+                if clock.last >= 12.0:
+                    stats["lookups_after_deadline"] += 1
+                raise PiSessionError("unavailable", "Cannot stat Pi session file: persistent")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(adapter_module, "_find_request_session", flaky)
+
+    def fake_sleep(_seconds):
+        if clock.last >= 12.0:
+            stats["sleeps_after_deadline"] += 1
+
+    monkeypatch.setattr(adapter_module.time, "sleep", fake_sleep)
+    adapter = PiAdapter()
+    monkeypatch.setattr(adapter, "_finish", lambda _t, r, **_k: r)
+    task = _task(tmp_path, rid, timeout_s=timeout_s)
+    return adapter, task, stats, clock
+
+
+def test_f3_unavailable_open_dialog_past_anchor_deadline_sleeps_every_poll(monkeypatch, tmp_path: Path):
+    adapter, task, stats, _clock = _f3_setup(monkeypatch, tmp_path, timeout_s=-1.0)
+
+    result = adapter.handle_task(task)
+
+    assert result.status == "failed"
+    assert result.exit_code == 1
+    assert result.reply.startswith("Pi session unavailable:")
+    assert stats["lookups_after_deadline"] > 1
+    assert stats["sleeps_after_deadline"] >= stats["lookups_after_deadline"] - 1
+    assert stats["sleeps_after_deadline"] > 0
+
+
+def test_f3_unavailable_open_dialog_with_finite_deadline_shorter_than_grace(monkeypatch, tmp_path: Path):
+    adapter, task, stats, _clock = _f3_setup(monkeypatch, tmp_path, timeout_s=15.0)
+
+    result = adapter.handle_task(task)
+
+    assert result.status == "incomplete"
+    assert result.exit_code == 2
+    assert result.reply == "Pi request timed out before a terminal CCB_DONE was observed."
+    assert stats["sleeps_after_deadline"] >= 1
+
+
+def test_f3_landing_check_unavailable_makes_no_anchor_verdict_this_poll(monkeypatch, tmp_path: Path):
+    rid = "20261220-000000-021-1"
+    sid = "8a18f4e0-1b8f-4d3b-8588-c741a703bc75"
+    session_dir = tmp_path / "sessions"
+    session_dir.mkdir()
+    binding = _binding(tmp_path, session_dir, sid)
+    backend = FakeBackend()
+
+    def send(pane, text):
+        backend.sent.append((pane, text))
+
+    backend.send_text = send
+    sleeps = {"n": 0}
+    monkeypatch.setenv("CCB_CASKD_PANE_CHECK_INTERVAL", "0")
+    monkeypatch.setattr("askd.adapters.pi._read_pi_state", lambda *_a, **_k: PROMPT if backend.sent else READY)
+    monkeypatch.setattr("askd.adapters.pi._confirm_pi_ready", lambda *_a, **_k: PROMPT if backend.sent else READY)
+    monkeypatch.setattr("askd.adapters.pi._load_destination", lambda _r: (tmp_path / ".pi-session", binding, ""))
+    monkeypatch.setattr("askd.adapters.pi._check_pane", lambda *_a: (backend, ""))
+
+    class _PostSendClock:
+        def __init__(self) -> None:
+            self.last = 0.0
+            self._started = False
+
+        def __call__(self) -> float:
+            if not backend.sent:
+                return 0.0
+            if not self._started:
+                self._started = True
+                self.last = 0.0
+                return 0.0
+            self.last += 1.0
+            return self.last
+
+    clock = _PostSendClock()
+    monkeypatch.setattr("askd.adapters.pi.time.monotonic", clock)
+    import askd.adapters.pi as adapter_module
+    from pi_comm import PiSessionError
+
+    real_find = adapter_module._find_request_session
+    landing_calls = {"n": 0}
+
+    def landing_with_unavailable(*args, **kwargs):
+        if backend.sent and clock.last >= 12.0:
+            landing_calls["n"] += 1
+            # The first read at the deadline is the main poll (good/missing); the
+            # landing check is the second and hits a transient unavailable error.
+            if landing_calls["n"] == 2:
+                raise PiSessionError("unavailable", "Cannot stat Pi session file: transient")
+        return real_find(*args, **kwargs)
+
+    monkeypatch.setattr(adapter_module, "_find_request_session", landing_with_unavailable)
+
+    def fake_sleep(_seconds):
+        if clock.last >= 12.0:
+            sleeps["n"] += 1
+
+    monkeypatch.setattr(adapter_module.time, "sleep", fake_sleep)
+    adapter = PiAdapter()
+    monkeypatch.setattr(adapter, "_finish", lambda _t, r, **_k: r)
+
+    result = adapter.handle_task(_task(tmp_path, rid, timeout_s=-1.0))
+
+    assert result.status == "failed"
+    assert result.reply == "Pi did not accept the request (Pi is showing a dialog)."
+    assert sleeps["n"] >= 1

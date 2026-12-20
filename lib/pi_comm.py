@@ -334,7 +334,9 @@ def _load_cached_session_path(
     try:
         session = _load_session_path(path, session_id)
     except PiSessionError as exc:
-        if cache is not None:
+        # A transient "unavailable" (stat/read) failure must not stick under
+        # unchanged metadata: a recovered file would keep raising forever.
+        if cache is not None and exc.kind != "unavailable":
             cache[key] = (None, exc)
         raise
     if cache is not None:

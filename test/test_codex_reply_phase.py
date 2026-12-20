@@ -222,6 +222,8 @@ def _drive_handle_task(
     max_wait_s: float | None = None,
     reader_factory=None,
     has_actionable_waiting=None,
+    cancel_event=None,
+    mark_cancelled: bool = False,
 ):
     # Prepend the user anchor so anchor_seen flips before assistant events.
     scripted = list(events)
@@ -252,7 +254,10 @@ def _drive_handle_task(
         suppress_completion_hook=suppress_completion_hook,
         caller_work_dir=caller_work_dir,
     )
-    task = QueuedTask(request=req, created_ms=0, req_id=req_id, done_event=threading.Event())
+    task = QueuedTask(
+        request=req, created_ms=0, req_id=req_id, done_event=threading.Event(),
+        cancel_event=cancel_event, cancelled=mark_cancelled,
+    )
     task.has_actionable_waiting = has_actionable_waiting
 
     adapter = codex_adapter.CodexAdapter()
@@ -1950,3 +1955,167 @@ def test_explicit_preanchor_deadline_uses_monotonic_across_wall_clock_jump(monke
     assert reader.waits >= 2
     assert mono[0] >= 50.06
     assert result.status == codex_adapter.COMPLETION_STATUS_INCOMPLETE
+
+
+def test_codex_cap_appends_still_working_sentence_only_with_positive_evidence(monkeypatch, tmp_path: Path):
+    req_id = make_req_id()
+    transcript = tmp_path / "bound.jsonl"
+    monkeypatch.setenv("CCB_CODEX_IDLE_TIMEOUT_S", "5")
+    monkeypatch.setenv("CCB_CODEX_MAX_WAIT_S", "0.08")
+    events = [
+        ("turn", "turn-own", "task_started"),
+        ("user", f"{REQ_ID_PREFIX} {req_id}", ""),
+        ("assistant", "Still working", "commentary"),
+    ]
+    result = _drive_handle_task(
+        monkeypatch, tmp_path, req_id, events, include_anchor=False,
+        timeout_explicit=False, timeout_s=0.03, idle_timeout_s=5,
+        max_wait_s=0.08, log_path=transcript,
+        reader_delays=[0.0, 0.0, 0.02],
+        event_log_paths=[transcript, transcript, transcript],
+    )
+    assert result.exit_code == 2
+    assert result.status == codex_adapter.COMPLETION_STATUS_INCOMPLETE
+    assert "maximum wait cap" in result.reply
+    assert result.reply.endswith(
+        "CCB stopped waiting; Codex was still working when last checked."
+    )
+
+
+def test_codex_cap_without_anchored_started_turn_keeps_todays_wording(monkeypatch, tmp_path: Path):
+    req_id = make_req_id()
+    transcript = tmp_path / "bound.jsonl"
+    monkeypatch.setenv("CCB_CODEX_IDLE_TIMEOUT_S", "5")
+    monkeypatch.setenv("CCB_CODEX_MAX_WAIT_S", "0.08")
+    result = _drive_handle_task(
+        monkeypatch, tmp_path, req_id,
+        [("assistant", "Still working", "commentary")],
+        timeout_explicit=False, timeout_s=0.03, idle_timeout_s=5,
+        max_wait_s=0.08, log_path=transcript,
+        reader_delays=[0.0, 0.02],
+        event_log_paths=[transcript, transcript],
+    )
+    assert result.exit_code == 2
+    assert "maximum wait cap" in result.reply
+    assert "CCB stopped waiting" not in result.reply
+
+
+def test_codex_cap_after_anchored_turn_aborted_keeps_todays_wording(monkeypatch, tmp_path: Path):
+    req_id = make_req_id()
+    transcript = tmp_path / "bound.jsonl"
+    monkeypatch.setenv("CCB_CODEX_IDLE_TIMEOUT_S", "5")
+    monkeypatch.setenv("CCB_CODEX_MAX_WAIT_S", "0.08")
+    events = [
+        ("turn", "turn-own", "task_started"),
+        ("user", f"{REQ_ID_PREFIX} {req_id}", ""),
+        ("turn", "turn-own", "turn_aborted"),
+    ]
+    result = _drive_handle_task(
+        monkeypatch, tmp_path, req_id, events, include_anchor=False,
+        timeout_explicit=False, timeout_s=0.03, idle_timeout_s=5,
+        max_wait_s=0.08, log_path=transcript,
+        reader_delays=[0.0, 0.0, 0.02],
+        event_log_paths=[transcript, transcript, transcript],
+    )
+    assert result.exit_code == 2
+    assert "CCB stopped waiting" not in result.reply
+
+
+def test_codex_cap_with_stale_transcript_growth_keeps_todays_wording(monkeypatch, tmp_path: Path):
+    req_id = make_req_id()
+    transcript = tmp_path / "bound.jsonl"
+    monkeypatch.setenv("CCB_CODEX_IDLE_TIMEOUT_S", "5")
+    monkeypatch.setenv("CCB_CODEX_MAX_WAIT_S", "0.08")
+    monkeypatch.setattr(codex_adapter, "CODEX_WORKING_EVIDENCE_S", 0.0)
+    events = [
+        ("turn", "turn-own", "task_started"),
+        ("user", f"{REQ_ID_PREFIX} {req_id}", ""),
+        ("assistant", "Still working", "commentary"),
+    ]
+    result = _drive_handle_task(
+        monkeypatch, tmp_path, req_id, events, include_anchor=False,
+        timeout_explicit=False, timeout_s=0.03, idle_timeout_s=5,
+        max_wait_s=0.08, log_path=transcript,
+        reader_delays=[0.0, 0.0, 0.03],
+        event_log_paths=[transcript, transcript, transcript],
+    )
+    assert result.exit_code == 2
+    assert "maximum wait cap" in result.reply
+    assert "CCB stopped waiting" not in result.reply
+
+
+def test_codex_reply_that_finishes_as_the_wait_is_cancelled_gets_no_still_working_sentence(monkeypatch, tmp_path: Path):
+    req_id = make_req_id()
+    transcript = tmp_path / "bound.jsonl"
+    cancel_event = threading.Event()
+
+    class _CancelWithDone(_TimedReader):
+        def wait_for_event(self, state, timeout):
+            event, state = super().wait_for_event(state, timeout)
+            if event is not None and event[0] == "assistant":
+                cancel_event.set()  # the daemon's expiry lands as the final answer is read
+            return event, state
+
+    def factory(**kw):
+        return _CancelWithDone(
+            [
+                ("turn", "turn-own", "task_started"),
+                ("user", f"{REQ_ID_PREFIX} {req_id}", ""),
+                ("assistant", f"All done.\nCCB_DONE: {req_id}", "final_answer"),
+            ],
+            log_path=transcript,
+            delays=[0.0, 0.0, 0.0],
+            event_paths=[transcript, transcript, transcript],
+        )
+
+    result = _drive_handle_task(
+        monkeypatch, tmp_path, req_id, [], include_anchor=False,
+        timeout_explicit=False, timeout_s=5.0, idle_timeout_s=5,
+        max_wait_s=10, log_path=transcript,
+        reader_factory=factory, cancel_event=cancel_event,
+    )
+    assert result.done_seen is True and result.exit_code == 0
+    assert "All done." in result.reply
+    assert "still working" not in result.reply
+
+
+def test_codex_cancel_with_empty_reply_keeps_default_text_and_appends_sentence(monkeypatch, tmp_path: Path):
+    req_id = make_req_id()
+    transcript = tmp_path / "bound.jsonl"
+    cancel_event = threading.Event()
+
+    class _CancelAfterAnchor(_TimedReader):
+        def wait_for_event(self, state, timeout):
+            event, state = super().wait_for_event(state, timeout)
+            if event is not None and event[0] == "user":
+                cancel_event.set()
+            return event, state
+
+    def factory(**kw):
+        return _CancelAfterAnchor(
+            [
+                ("turn", "turn-own", "task_started"),
+                ("user", f"{REQ_ID_PREFIX} {req_id}", ""),
+            ],
+            log_path=transcript,
+            delays=[0.0, 0.0],
+            event_paths=[transcript, transcript],
+        )
+
+    notifications: list[dict] = []
+    result = _drive_handle_task(
+        monkeypatch, tmp_path, req_id, [], include_anchor=False,
+        timeout_explicit=False, timeout_s=5.0, idle_timeout_s=5,
+        max_wait_s=10, log_path=transcript,
+        reader_factory=factory, cancel_event=cancel_event, mark_cancelled=True,
+        notifications=notifications,
+    )
+    assert result.exit_code == 2
+    assert result.status == codex_adapter.COMPLETION_STATUS_CANCELLED
+    assert result.reply == ""
+    assert len(notifications) == 1
+    reply = notifications[0]["reply"]
+    assert reply == (
+        "Task cancelled or timed out before completion. "
+        "CCB stopped waiting; Codex was still working when last checked."
+    )

@@ -73,6 +73,9 @@ class FakeBackend:
     def is_alive(self, _pane):
         return True
 
+    def pane_liveness(self, _pane):
+        return "alive"
+
     def find_pane_by_title_marker(self, _marker, _cwd):
         return "%12"
 
@@ -254,11 +257,12 @@ def test_an_explicit_timeout_is_still_a_wall_clock(monkeypatch, tmp_path):
     clock = Clock(step=1.0)
     monkeypatch.setattr("askd.adapters.pi.time.monotonic", clock)
 
-    def is_alive(self, _pane):
+    def pane_liveness(self, _pane):
         _append(session_path, [_row(f"grow{clock.reads}", f"step {clock.reads}", parent="-", stop="tool_use")])
-        return True
+        return "alive"
 
-    monkeypatch.setattr(FakeBackend, "is_alive", is_alive)
+    monkeypatch.setenv("CCB_CASKD_PANE_CHECK_INTERVAL", "0")
+    monkeypatch.setattr(FakeBackend, "pane_liveness", pane_liveness)
 
     result = adapter.handle_task(
         _task(tmp_path, timeout_s=10, timeout_explicit=True, idle_timeout_s=1000, max_wait_s=100000)
@@ -303,16 +307,17 @@ def test_a_growing_transcript_keeps_the_request_alive_past_the_timeout(monkeypat
     clock = Clock(step=1.0)
     monkeypatch.setattr("askd.adapters.pi.time.monotonic", clock)
 
-    def is_alive(self, _pane):
+    def pane_liveness(self, _pane):
         # Each poll: the transcript grows, so the request must stay alive.
         _append(session_path, [
             _row(f"grow{clock.reads}", f"still working {clock.reads}", parent="-", stop="tool_use")
         ])
         if clock.reads >= 40:
             _append(session_path, [_row("final", f"All packages pass.\nCCB_DONE: {REQ_ID}", parent="-")])
-        return True
+        return "alive"
 
-    monkeypatch.setattr(FakeBackend, "is_alive", is_alive)
+    monkeypatch.setenv("CCB_CASKD_PANE_CHECK_INTERVAL", "0")
+    monkeypatch.setattr(FakeBackend, "pane_liveness", pane_liveness)
 
     # The nominal timeout is 10 s; the turn actually needs ~40 s of work.
     result = adapter.handle_task(
@@ -358,13 +363,14 @@ def test_a_busy_pane_keeps_the_request_alive_through_the_idle_window(monkeypatch
     clock = Clock(step=1.0)
     monkeypatch.setattr("askd.adapters.pi.time.monotonic", clock)
 
-    def is_alive(self, _pane):
+    def pane_liveness(self, _pane):
         if clock.reads == 40:
             # Still busy at t≈360, well past the 120 s idle window; now done.
             _append(session_path, [_row("late", f"Done.\nCCB_DONE: {REQ_ID}", parent="-")])
-        return True
+        return "alive"
 
-    monkeypatch.setattr(FakeBackend, "is_alive", is_alive)
+    monkeypatch.setenv("CCB_CASKD_PANE_CHECK_INTERVAL", "0")
+    monkeypatch.setattr(FakeBackend, "pane_liveness", pane_liveness)
 
     result = adapter.handle_task(
         _task(tmp_path, timeout_s=10, idle_timeout_s=5, max_wait_s=100000)

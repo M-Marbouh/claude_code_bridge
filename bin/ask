@@ -2859,7 +2859,9 @@ export CCB_WORK_DIR="{os.getcwd()}"
 rc=$?
 echo "[CCB_TASK_END] task={task_id} provider={provider} exit_code=$rc"
 echo "$(_now) finished exit_code=$rc" >> {quoted_status}
-if [ "$rc" -ne 0 ]; then
+if [ "$rc" -gt 128 ]; then
+  echo "$(_now) waiter_stopped exit_code=$rc" >> {quoted_status}
+elif [ "$rc" -ne 0 ]; then
   echo "$(_now) failed exit_code=$rc" >> {quoted_status}
 fi
 exit "$rc"

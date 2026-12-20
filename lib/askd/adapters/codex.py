@@ -55,6 +55,10 @@ from task_receipts import PersistOutcome, persist_proven_result
 from terminal import get_backend_for_session, is_windows
 
 
+#: Evidence window for "Codex was still working": transcript growth within this many seconds.
+CODEX_WORKING_EVIDENCE_S = 60.0
+
+
 def _now_ms() -> int:
     return int(time.time() * 1000)
 
@@ -636,6 +640,7 @@ class CodexAdapter(BaseProviderAdapter):
         pending_turn_id: Optional[str] = None
         anchored_turn_id: Optional[str] = None
         aborted_turn_id: Optional[str] = None
+        anchored_turn_terminal = False
 
         # Idle timeout detection for degraded completion
         idle_timeout = float(os.environ.get("CCB_CASKD_IDLE_TIMEOUT", "8.0"))
@@ -658,7 +663,7 @@ class CodexAdapter(BaseProviderAdapter):
         def apply_event(event: tuple[str, str, str], event_state: dict) -> Optional[str]:
             nonlocal anchor_seen, anchor_ms, anchor_bound_log, last_transcript_growth_at
             nonlocal last_transcript_size, codex_log_path_at_anchor, codex_session_id_at_anchor
-            nonlocal pending_turn_id, anchored_turn_id, aborted_turn_id, terminal_note
+            nonlocal pending_turn_id, anchored_turn_id, aborted_turn_id, anchored_turn_terminal, terminal_note
             nonlocal terminal_reply, latest_final, done_seen, done_ms
             nonlocal _last_reply_snapshot, _last_reply_changed_at
 
@@ -678,15 +683,18 @@ class CodexAdapter(BaseProviderAdapter):
                     if anchor_seen and aborted_turn_id and text != aborted_turn_id:
                         anchored_turn_id = text
                         aborted_turn_id = None
+                        anchored_turn_terminal = False
                         terminal_note = None
                         latest_final = None
                         task.progress.update({"phase": "replying", "last_activity_at": time.time()})
                 elif anchor_seen and anchored_turn_id and text == anchored_turn_id:
                     if phase == "task_complete":
+                        anchored_turn_terminal = True
                         terminal_note = "[Incomplete: Codex turn ended without CCB_DONE.]"
                         return "incomplete"
                     if phase == "turn_aborted":
                         aborted_turn_id = text
+                        anchored_turn_terminal = True
                         task.progress.update({"phase": "interrupted", "last_activity_at": time.time()})
                 return None
 
@@ -940,6 +948,22 @@ class CodexAdapter(BaseProviderAdapter):
                 else "Codex maximum wait cap reached without CCB_DONE."
             )
             reply = f"{reply.rstrip()}\n\n[Incomplete: {timeout_note}]" if reply.strip() else timeout_note
+        cancelled = bool(
+            task.cancelled or (task.cancel_event and task.cancel_event.is_set())
+        )
+        working_evidence = bool(
+            not done_seen
+            and anchor_seen
+            and anchored_turn_id
+            and anchored_turn_terminal is False
+            and not aborted_turn_id
+            and last_transcript_growth_at is not None
+            and (time.monotonic() - last_transcript_growth_at) <= CODEX_WORKING_EVIDENCE_S
+        )
+        stopped_working = working_evidence and (timeout_reason == "cap" or cancelled)
+        working_note = "CCB stopped waiting; Codex was still working when last checked."
+        if stopped_working and reply.strip():
+            reply = f"{reply.rstrip()} {working_note}"
         status = COMPLETION_STATUS_COMPLETED if done_seen else COMPLETION_STATUS_INCOMPLETE
         if task.cancelled:
             status = COMPLETION_STATUS_CANCELLED
@@ -993,6 +1017,8 @@ class CodexAdapter(BaseProviderAdapter):
         reply_for_hook = reply
         if not reply_for_hook.strip():
             reply_for_hook = default_reply_for_status(status, done_seen=done_seen)
+            if stopped_working:
+                reply_for_hook = f"{reply_for_hook} {working_note}"
 
         # Item 2: `codex_log_path_at_anchor`/`codex_session_id_at_anchor`
         # are the transcript proof captured when the anchor was confirmed,

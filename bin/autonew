@@ -12,6 +12,9 @@ Pi is gated: it refuses (exit 1, nothing typed) unless the project publishes exa
 session, that pane's identity verifies, and the pane is confirmed idle. A reset that lands on a busy
 Pi would drop the in-flight turn, and one that lands on a draft would concatenate with it.
 
+Codex is refused (exit 1) when its bound transcript shows a running turn, and when Codex itself
+answers that /new is disabled during a task. An unreadable or missing transcript still sends.
+
 mswea is headless, so it is not typed into: the one live session's saved conversation is moved
 aside under both session locks, and an ask in progress refuses the reset.
 
@@ -21,8 +24,11 @@ without any context injection or protocol wrapping.
 
 from __future__ import annotations
 
+import json
 import os
 import sys
+import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 script_dir = Path(__file__).resolve().parent
@@ -30,6 +36,7 @@ lib_dir = script_dir.parent / "lib"
 sys.path.insert(0, str(lib_dir))
 
 from cli_output import EXIT_ERROR, EXIT_OK
+from launcher_identity import process_start_epoch
 from pane_registry import load_registry_by_project_id, _get_providers_map
 from pi_comm import reset_destination
 from project_id import compute_ccb_project_id
@@ -45,6 +52,204 @@ PROVIDER_COMMANDS = {
     "pi": "/new",
     "mswea": "",
 }
+
+
+# Codex 0.179.0 refuses /new with this line while a task is running.
+CODEX_REFUSAL_LINE = "'/new' is disabled while a task is in progress"
+CODEX_TURN_TAIL_BYTES = 1024 * 1024
+CODEX_TURN_TAIL_LINES = 2000
+CODEX_REFUSAL_WAIT_S = 3.0
+CODEX_REFUSAL_POLL_S = 0.2
+
+
+def _record_launch_id(record: dict) -> str:
+    return str(record.get("ccb_session_id") or record.get("session_id") or "").strip()
+
+
+def _codex_entry(record: dict) -> dict:
+    if not isinstance(record, dict):
+        return {}
+    entry = _get_providers_map(record).get("codex")
+    return entry if isinstance(entry, dict) else {}
+
+
+def _codex_bound_rollout(record: dict, work_dir: Path) -> Path | None:
+    entry = _codex_entry(record)
+    raw = str(entry.get("codex_session_path") or "").strip()
+    if not raw:
+        session_file = str(entry.get("session_file") or "").strip()
+        data = {}
+        if session_file:
+            try:
+                loaded = json.loads(Path(session_file).expanduser().read_text(encoding="utf-8-sig"))
+                data = loaded if isinstance(loaded, dict) else {}
+            except Exception:
+                data = {}
+        else:
+            try:
+                from caskd_session import load_project_session
+
+                session = load_project_session(Path(work_dir))
+                data = session.data if session is not None else {}
+            except Exception:
+                data = {}
+        raw = str(data.get("codex_session_path") or "").strip() if isinstance(data, dict) else ""
+    if not raw:
+        return None
+    try:
+        return Path(raw).expanduser()
+    except Exception:
+        return None
+
+
+def _parse_row_timestamp(value: object) -> float | None:
+    raw = str(value or "").strip()
+    if not raw:
+        return None
+    try:
+        return float(raw)
+    except ValueError:
+        pass
+    normalized = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
+    try:
+        parsed = datetime.fromisoformat(normalized)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc).timestamp()
+
+
+def _last_codex_turn_row(log_path: Path):
+    try:
+        from codex_comm import CodexLogReader
+
+        reader = CodexLogReader()
+        lines = reader._iter_lines_reverse(
+            log_path,
+            max_bytes=CODEX_TURN_TAIL_BYTES,
+            max_lines=CODEX_TURN_TAIL_LINES,
+        )
+    except Exception:
+        return None
+    for line in lines:
+        if not line.startswith("{"):
+            continue
+        try:
+            entry = json.loads(line)
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(entry, dict):
+            continue
+        try:
+            event = CodexLogReader._extract_event(entry)
+        except Exception:
+            continue
+        if event and event[0] == "turn":
+            return entry, event
+    return None
+
+
+def _pane_process_start(backend, pane_id: str) -> float | None:
+    getter = getattr(backend, "pane_pid", None)
+    if not callable(getter):
+        return None
+    try:
+        raw = str(getter(pane_id) or "").strip()
+    except Exception:
+        return None
+    if not raw.isdigit():
+        return None
+    try:
+        return process_start_epoch(int(raw))
+    except Exception:
+        return None
+
+
+def _codex_is_busy(record: dict, work_dir: Path, backend, pane_id: str) -> bool:
+    log_path = _codex_bound_rollout(record, work_dir)
+    if log_path is None:
+        return False
+    last = _last_codex_turn_row(log_path)
+    if last is None:
+        return False
+    entry, event = last
+    if event[2] != "task_started":
+        return False
+    started_at = _parse_row_timestamp(entry.get("timestamp"))
+    pane_started_at = _pane_process_start(backend, pane_id)
+    if (
+        started_at is not None
+        and pane_started_at is not None
+        and started_at < pane_started_at
+    ):
+        return False
+    return True
+
+
+def _capture_pane_text(backend, pane_id: str) -> str | None:
+    for name in ("get_pane_content", "get_text"):
+        getter = getattr(backend, name, None)
+        if not callable(getter):
+            continue
+        try:
+            text = getter(pane_id)
+        except Exception:
+            return None
+        return text if isinstance(text, str) else None
+    return None
+
+
+def _wait_for_codex_refusal(backend, pane_id: str, baseline_count: int) -> bool:
+    deadline = time.monotonic() + CODEX_REFUSAL_WAIT_S
+    while True:
+        text = _capture_pane_text(backend, pane_id)
+        if text is not None and text.count(CODEX_REFUSAL_LINE) > baseline_count:
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(CODEX_REFUSAL_POLL_S)
+
+
+def _reset_codex(work_dir: Path, project_id: str, record: dict, pane_id: str, backend) -> int:
+    launch_id = _record_launch_id(record)
+
+    def refuse(message: str) -> int:
+        print(f"[ERROR] codex: {message}", file=sys.stderr)
+        return EXIT_ERROR
+
+    from pane_lock import PaneLockError, pane_injection_lock
+
+    try:
+        with pane_injection_lock(backend, pane_id, None):
+            fresh = load_registry_by_project_id(project_id, "codex")
+            if not fresh:
+                return refuse("Codex registry record is no longer available; refusing to send /new")
+            fresh_pane_id = str(_codex_entry(fresh).get("pane_id") or "").strip()
+            if fresh_pane_id != pane_id or _record_launch_id(fresh) != launch_id:
+                return refuse("Codex destination changed; refusing to send /new")
+            try:
+                alive = bool(backend.is_alive(pane_id))
+            except Exception:
+                alive = False
+            if not alive:
+                return refuse(f"codex pane {pane_id} is not alive.")
+            if _codex_is_busy(fresh, work_dir, backend, pane_id):
+                return refuse("Codex is working; refusing to send /new")
+            before_text = _capture_pane_text(backend, pane_id)
+            backend.send_text(pane_id, "/new")
+    except PaneLockError as exc:
+        return refuse(f"pane injection lock unavailable: {exc}")
+    except Exception as e:
+        print(f"[ERROR] Failed to send /new: {e}", file=sys.stderr)
+        return EXIT_ERROR
+
+    if before_text is not None:
+        if _wait_for_codex_refusal(backend, pane_id, before_text.count(CODEX_REFUSAL_LINE)):
+            print("[ERROR] Codex refused /new: a task is in progress", file=sys.stderr)
+            return EXIT_ERROR
+    print(f"Sent /new to codex (pane: {pane_id})")
+    return EXIT_OK
 
 
 def _usage() -> None:
@@ -158,6 +363,9 @@ def main(argv: list[str]) -> int:
         except Exception as e:
             print(f"[ERROR] Failed to check pane status: {e}", file=sys.stderr)
             return EXIT_ERROR
+
+    if provider == "codex":
+        return _reset_codex(work_dir, project_id, record, pane_id, backend)
 
     # Send reset command to the pane
     reset_cmd = PROVIDER_COMMANDS[provider]

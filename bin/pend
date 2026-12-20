@@ -71,6 +71,7 @@ RECEIPT_RECOVERED_LATE = "recovered-late"
 RECEIPT_AWAITING_PEER = "awaiting-peer"
 RECEIPT_FAILED = "failed"
 RECEIPT_CANCELLED = "cancelled"
+RECEIPT_WAIT_STOPPED = "wait-stopped"
 
 
 class OverlayItem:
@@ -751,6 +752,25 @@ def _recover_provider_reply(receipt: dict) -> str | None:
     return None
 
 
+def _recover_reply_once(receipt: dict, recovery_cache: dict | None) -> str:
+    """Recover a provider reply at most once per receipt per command."""
+    key = id(receipt)
+    if recovery_cache is not None and key in recovery_cache:
+        cached = recovery_cache[key]
+        if isinstance(cached, HermesStateError):
+            raise cached
+        return cached
+    try:
+        value = _recover_provider_reply(receipt) or ""
+    except HermesStateError as exc:
+        if recovery_cache is not None:
+            recovery_cache[key] = exc
+        raise
+    if recovery_cache is not None:
+        recovery_cache[key] = value
+    return value
+
+
 def _reconcile_peer_delivery(receipt: dict) -> dict:
     if str(receipt.get("delivery_confirmation") or "") != "sent":
         return receipt
@@ -800,6 +820,13 @@ def _saved_pend_status(receipt: dict, *, recovered: str = "") -> str:
         return RECEIPT_CANCELLED
     if saved_status == "failed":
         return RECEIPT_FAILED
+    if (
+        not saved_status
+        and finished
+        and exit_code is not None
+        and exit_code > 128
+    ):
+        return RECEIPT_WAIT_STOPPED
     if (
         finished and exit_code == 0
         and str(receipt.get("provider") or "").startswith("peer-")
@@ -861,7 +888,9 @@ def _current_role_for_receipt(receipt: dict) -> str:
     return roles_for_record(record).get(live_id, "none")
 
 
-def _show_receipt(receipt: dict, *, provenance: bool = False) -> int:
+def _show_receipt(
+    receipt: dict, *, provenance: bool = False, recovery_cache: dict | None = None
+) -> int:
     receipt = _reconcile_peer_delivery(receipt)
     task_id = str(receipt.get("task_id") or "")
     status_path = Path(str(receipt.get("status_file") or ""))
@@ -872,7 +901,7 @@ def _show_receipt(receipt: dict, *, provenance: bool = False) -> int:
     finished, exit_code, _finished_at = _status_finished(status_path)
     if not peer_reply and server_status != "completed" and (not finished or exit_code != 0 or server_status == "incomplete"):
         try:
-            recovered = _recover_provider_reply(receipt)
+            recovered = _recover_reply_once(receipt, recovery_cache)
         except HermesStateError as exc:
             print(f"[ERROR] Hermes state DB {exc.kind}: {exc}", file=sys.stderr)
             return EXIT_ERROR
@@ -904,6 +933,21 @@ def _show_receipt(receipt: dict, *, provenance: bool = False) -> int:
     if server_result:
         print(prepare_agent_visible_reply(server_result, task_id))
         return EXIT_OK
+    if (
+        not peer_reply
+        and not server_status
+        and not recovered
+        and not server_result
+        and finished
+        and exit_code is not None
+        and exit_code > 128
+    ):
+        print(
+            f"[WAIT-STOPPED] task={task_id} provider={receipt.get('provider', '')} "
+            "the waiting process ended; the provider may still be working",
+            file=sys.stderr,
+        )
+        return EXIT_NO_REPLY
     if not finished:
         pid = _status_pid(status_path)
         if pid is not None and not _pid_is_alive(pid) and _status_is_stale(status_path, receipt):
@@ -940,7 +984,7 @@ def _show_receipt(receipt: dict, *, provenance: bool = False) -> int:
         print(prepare_agent_visible_reply(output, task_id))
     elif exit_code == 0:
         try:
-            recovered = _recover_provider_reply(receipt)
+            recovered = _recover_reply_once(receipt, recovery_cache)
         except HermesStateError as exc:
             print(f"[ERROR] Hermes state DB {exc.kind}: {exc}", file=sys.stderr)
             return EXIT_ERROR
@@ -952,14 +996,26 @@ def _show_receipt(receipt: dict, *, provenance: bool = False) -> int:
     return EXIT_OK if exit_code == 0 else EXIT_ERROR
 
 
-def _receipt_has_completed_reply(receipt: dict) -> bool:
+def _receipt_has_completed_reply(
+    receipt: dict, *, recovery_cache: dict | None = None
+) -> bool:
     provider = str(receipt.get("provider") or "").strip().lower()
     if provider.startswith("peer-"):
         return bool(read_peer_reply(receipt))
     if read_server_result(receipt):
         return True
     status_path = Path(str(receipt.get("status_file") or ""))
-    finished, _exit_code, _finished_at = _status_finished(status_path)
+    finished, exit_code, _finished_at = _status_finished(status_path)
+    if (
+        finished
+        and exit_code is not None
+        and exit_code > 128
+        and not read_server_result_status(receipt)
+    ):
+        try:
+            return bool(_recover_reply_once(receipt, recovery_cache))
+        except HermesStateError:
+            return False
     return finished
 
 
@@ -982,6 +1038,12 @@ def classify_receipt_state(receipt: dict) -> str:
         and bool(receipt.get("reply_expected"))
     ):
         return RECEIPT_PEER_AWAITING
+    if (
+        exit_code is not None
+        and exit_code > 128
+        and not read_server_result_status(receipt)
+    ):
+        return RECEIPT_WAIT_STOPPED
     return RECEIPT_COMPLETED
 
 
@@ -1044,6 +1106,7 @@ def _overlay_items(
     requested: int,
     explicit_count: bool,
     duplicate_mode: bool = False,
+    recovery_cache: dict | None = None,
 ) -> list[OverlayItem]:
     """`duplicate_mode` is Gap 4: True whenever the responder here was
     disambiguated from a genuine multi-session pool (Task 5) rather than
@@ -1067,7 +1130,16 @@ def _overlay_items(
     sequence = 0
     for _path, receipt in records:
         state = classify_receipt_state(receipt)
-        if explicit_count and not _receipt_has_completed_reply(receipt):
+        if state == RECEIPT_WAIT_STOPPED:
+            try:
+                recovered_wait_stopped = _recover_reply_once(receipt, recovery_cache)
+            except HermesStateError:
+                recovered_wait_stopped = ""
+            if recovered_wait_stopped:
+                state = RECEIPT_COMPLETED
+        if explicit_count and not _receipt_has_completed_reply(
+            receipt, recovery_cache=recovery_cache
+        ):
             continue
         sequence -= 1
         items.append(
@@ -1127,14 +1199,22 @@ def _overlay_items(
 
 
 def _show_overlay_items(
-    items: list[OverlayItem], *, prefix_task_ids: bool, provenance: bool = False
+    items: list[OverlayItem], *,
+    prefix_task_ids: bool,
+    provenance: bool = False,
+    recovery_cache: dict | None = None,
 ) -> int:
     result = EXIT_OK
     for index, item in enumerate(items):
         if item.source == "receipt" and item.receipt is not None:
             if prefix_task_ids:
                 print(f"[TASK {item.receipt.get('task_id', '')}]")
-            current = _show_receipt(item.receipt, provenance=provenance)
+            if recovery_cache is not None and id(item.receipt) in recovery_cache:
+                current = _show_receipt(
+                    item.receipt, provenance=provenance, recovery_cache=recovery_cache
+                )
+            else:
+                current = _show_receipt(item.receipt, provenance=provenance)
         else:
             print(prepare_agent_visible_reply(item.reply, ""))
             current = EXIT_OK
@@ -1148,13 +1228,21 @@ def _show_overlay_items(
 
 
 def _show_receipts(
-    records: list[tuple[Path, dict]], *, prefix_task_ids: bool, provenance: bool = False
+    records: list[tuple[Path, dict]], *,
+    prefix_task_ids: bool,
+    provenance: bool = False,
+    recovery_cache: dict | None = None,
 ) -> int:
     result = EXIT_OK
     for index, (_path, receipt) in enumerate(records):
         if prefix_task_ids:
             print(f"[TASK {receipt.get('task_id', '')}]")
-        current = _show_receipt(receipt, provenance=provenance)
+        if recovery_cache is not None and id(receipt) in recovery_cache:
+            current = _show_receipt(
+                receipt, provenance=provenance, recovery_cache=recovery_cache
+            )
+        else:
+            current = _show_receipt(receipt, provenance=provenance)
         if current == EXIT_ERROR:
             result = EXIT_ERROR
         elif current == EXIT_NO_REPLY and result == EXIT_OK:
@@ -1204,7 +1292,7 @@ def _show_ambiguous_tasks(records: list[tuple[Path, dict]]) -> int:
         task_id = str(receipt.get("task_id") or "")
         provider = str(receipt.get("provider") or "")
         status = _saved_pend_status(receipt)
-        if status in {RECEIPT_INCOMPLETE, RECEIPT_INCOMPLETE_RUNNING}:
+        if status in {RECEIPT_INCOMPLETE, RECEIPT_INCOMPLETE_RUNNING, RECEIPT_WAIT_STOPPED}:
             try:
                 recovered = _recover_provider_reply(receipt)
             except HermesStateError as exc:
@@ -1237,6 +1325,7 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--legacy", action="store_true", help="Use the provider's legacy conversation reader")
     parser.add_argument("--live-id", help="Select this provider's exact live session in the current launch")
     args = parser.parse_intermixed_args(argv[1:])
+    recovery_cache: dict = {}
 
     target = args.target.strip().lower()
     remote_request_id = ""
@@ -1466,6 +1555,7 @@ def main(argv: list[str]) -> int:
             requested=count,
             explicit_count=args.count is not None,
             duplicate_mode=responder_pool_size > 1,
+            recovery_cache=recovery_cache,
         )
         if not items:
             if args.count is not None:
@@ -1481,7 +1571,10 @@ def main(argv: list[str]) -> int:
                 )
             return EXIT_NO_REPLY
         return _show_overlay_items(
-            items, prefix_task_ids=args.count is not None, provenance=member_selected
+            items,
+            prefix_task_ids=args.count is not None,
+            provenance=member_selected,
+            recovery_cache=recovery_cache,
         )
 
     if not records:
@@ -1491,7 +1584,11 @@ def main(argv: list[str]) -> int:
         )
         return EXIT_NO_REPLY
     if args.count is not None:
-        records = [record for record in records if _receipt_has_completed_reply(record[1])]
+        records = [
+            record
+            for record in records
+            if _receipt_has_completed_reply(record[1], recovery_cache=recovery_cache)
+        ]
         if not records:
             print(
                 f"[NO TASK] No completed {target} replies in current CCB session; "
@@ -1502,7 +1599,10 @@ def main(argv: list[str]) -> int:
     count = args.count if args.count is not None else 1
     selected = records[:count]
     return _show_receipts(
-        selected, prefix_task_ids=args.count is not None, provenance=member_selected
+        selected,
+        prefix_task_ids=args.count is not None,
+        provenance=member_selected,
+        recovery_cache=recovery_cache,
     )
 
 

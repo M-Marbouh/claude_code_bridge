@@ -1,11 +1,20 @@
 """Unified askd adapter for a Pi coding-agent pane."""
 from __future__ import annotations
 
+import os
 import time
 from pathlib import Path
 from typing import Any
 
-from askd.adapters.base import BaseProviderAdapter, ProviderRequest, ProviderResult, QueuedTask, route_session_key
+from askd.adapters.base import (
+    BaseProviderAdapter,
+    PaneDeathTracker,
+    ProviderRequest,
+    ProviderResult,
+    QueuedTask,
+    probe_pane_liveness,
+    route_session_key,
+)
 from askd.unsent import PI_UNSENT_REPLY
 from askd.completion_delivery import persist_and_notify
 from askd_timeout import codex_idle_timeout_s, codex_max_wait_s, positive_timeout_s
@@ -31,12 +40,15 @@ from pi_comm import (
 )
 from project_id import compute_ccb_project_id
 from providers import PI_SPEC
-from terminal import get_backend_for_session
+from terminal import get_backend_for_session, is_windows
 
 PARK_TIMEOUT_S = 60.0
 ANCHOR_TIMEOUT_S = 12.0
 # Pi writes its retry context_edit ~1 ms after a failed row; a session read can land in between.
 ERROR_GRACE_S = 10.0
+# A Pi session read that fails as "unavailable" (stat/read error) is retried this long
+# before the request is declared failed; any good read resets the window.
+UNAVAILABLE_ERROR_GRACE_S = 10.0
 # A retry whose pane stays confirmed idle this long has stopped without writing a reply.
 RETRY_IDLE_S = 30.0
 # The pre-send readiness policy lives in pi_comm, where EVERY CCB send into a Pi pane reads it.
@@ -162,12 +174,14 @@ def _anchor_landed(
     bound_session_id: str,
     start_dir: str | Path | None,
     cache: dict,
-) -> bool:
+) -> bool | None:
     try:
         found, _exchange, lookup_error, _candidates = _find_request_session(
             session_dir, work_dir, req_id, bound_session_id=bound_session_id, start_dir=start_dir, cache=cache,
         )
-    except PiSessionError:
+    except PiSessionError as exc:
+        if exc.kind == "unavailable":
+            return None  # no verdict this poll; fall through to the regular checks and sleep
         return True  # the main poll reports the session error
     return found is not None or lookup_error == "ambiguous"
 
@@ -569,8 +583,16 @@ class PiAdapter(BaseProviderAdapter):
         bound_transcript_session_id = ""
         last_transcript_size: int | None = None
         last_activity_at: float | None = None
+        pane_death_tracker = PaneDeathTracker()
+        default_interval = "5.0" if is_windows() else "2.0"
+        pane_check_interval = float(os.environ.get("CCB_CASKD_PANE_CHECK_INTERVAL", default_interval))
+        last_pane_check: float | None = None
+        unavailable_since: float | None = None
         while True:
             now = time.monotonic()
+            no_reading = False
+            if last_pane_check is None:
+                last_pane_check = now
             # The only production setter is the daemon's wait expiry, i.e. the caller stopped
             # waiting -- not an abort of Pi. Keep tracking to this adapter's deadline and
             # report the real outcome, so an already-injected turn is never lost.
@@ -583,13 +605,16 @@ class PiAdapter(BaseProviderAdapter):
                 _write_log(
                     f"[INFO] caller stopped waiting; still tracking provider=pi req_id={task.req_id}"
                 )
-            if not backend.is_alive(str(session["pane_id"])):
-                result = ProviderResult(
-                    exit_code=2, reply="Pi pane died during the request.", req_id=task.req_id,
-                    session_key=session_key, done_seen=False, anchor_seen=anchor_seen,
-                    anchor_ms=anchor_ms, status=COMPLETION_STATUS_INCOMPLETE,
-                )
-                break
+            if now - last_pane_check >= pane_check_interval:
+                liveness = probe_pane_liveness(backend, pane_id)
+                if pane_death_tracker.observe(liveness):
+                    result = ProviderResult(
+                        exit_code=2, reply="Pi pane died during the request.", req_id=task.req_id,
+                        session_key=session_key, done_seen=False, anchor_seen=anchor_seen,
+                        anchor_ms=anchor_ms, status=COMPLETION_STATUS_INCOMPLETE,
+                    )
+                    break
+                last_pane_check = now
             pane_state = _read_pi_state(session)
             saw_busy = saw_busy or pane_state.status == "busy"
             try:
@@ -598,12 +623,33 @@ class PiAdapter(BaseProviderAdapter):
                     start_dir=session.get("start_dir"), cache=session_cache,
                 )
             except PiSessionError as exc:
-                result = ProviderResult(
-                    exit_code=1, reply=f"Pi session {exc.kind}: {exc}", req_id=task.req_id,
-                    session_key=session_key, done_seen=False, anchor_seen=anchor_seen,
-                    anchor_ms=anchor_ms, status=COMPLETION_STATUS_FAILED,
-                )
-                break
+                if exc.kind != "unavailable":
+                    result = ProviderResult(
+                        exit_code=1, reply=f"Pi session {exc.kind}: {exc}", req_id=task.req_id,
+                        session_key=session_key, done_seen=False, anchor_seen=anchor_seen,
+                        anchor_ms=anchor_ms, status=COMPLETION_STATUS_FAILED,
+                    )
+                    break
+                if unavailable_since is None:
+                    unavailable_since = now
+                if now - unavailable_since >= UNAVAILABLE_ERROR_GRACE_S:
+                    result = ProviderResult(
+                        exit_code=1, reply=f"Pi session {exc.kind}: {exc}", req_id=task.req_id,
+                        session_key=session_key, done_seen=False, anchor_seen=anchor_seen,
+                        anchor_ms=anchor_ms, status=COMPLETION_STATUS_FAILED,
+                    )
+                    break
+                # No reading this poll: fall through to the anchor/cap/idle/deadline checks.
+                no_reading = True
+                if anchor_seen and pane_state.status == "busy":
+                    last_activity_at = now
+                retry_idle_at = None
+                found = None
+                exchange = None
+                lookup_error = ""
+                candidates = ()
+            else:
+                unavailable_since = None
             bound_session = next((candidate for candidate in candidates if candidate.session_id == pi_session_id), None)
             if bound_session is not None:
                 transcript_path = str(bound_session.path)
@@ -766,17 +812,23 @@ class PiAdapter(BaseProviderAdapter):
                             extra={"destination_transcript_path": transcript_path, "destination_conversation_id": pi_session_id},
                         )
                         break
-            if not anchor_seen and now >= anchor_deadline:
+            if not anchor_seen and now >= anchor_deadline and not no_reading:
                 deadline_state = pane_state.status
                 if deadline_state == "ready":
                     deadline_state = _confirm_pi_ready(session, deadline).status
-                if deadline_state in {"ready", "prompt"} and _anchor_landed(
-                    session_dir, work_dir, task.req_id, bound_session_id=bound_session_id,
-                    start_dir=session.get("start_dir"), cache=session_cache,
-                ):
-                    # The request reached Pi's transcript during confirmation; let the
-                    # next poll track it instead of reporting a lost request.
-                    continue
+                if deadline_state in {"ready", "prompt"}:
+                    landed = _anchor_landed(
+                        session_dir, work_dir, task.req_id, bound_session_id=bound_session_id,
+                        start_dir=session.get("start_dir"), cache=session_cache,
+                    )
+                    if landed is True:
+                        # The request reached Pi's transcript during confirmation; let the
+                        # next poll track it instead of reporting a lost request.
+                        continue
+                    if landed is None:
+                        # The landing check itself could not read: make no anchor verdict
+                        # this poll; fall through to the cap/idle/deadline checks and sleep.
+                        deadline_state = ""
                 if deadline_state == "ready":
                     if saw_busy:
                         result = ProviderResult(
@@ -843,9 +895,12 @@ class PiAdapter(BaseProviderAdapter):
                     # publishing fresh busy snapshots, so no amount of activity
                     # may outlive it.
                     if expired_reason == "cap":
+                        cap_reply = "Pi request reached its maximum wait without a terminal CCB_DONE."
+                        if pane_state.status == "busy":
+                            cap_reply += " CCB stopped waiting; Pi was still working when last checked."
                         result = ProviderResult(
                             exit_code=2,
-                            reply="Pi request reached its maximum wait without a terminal CCB_DONE.",
+                            reply=cap_reply,
                             req_id=task.req_id, session_key=session_key, done_seen=False,
                             anchor_seen=anchor_seen, anchor_ms=anchor_ms, log_path=transcript_path,
                             status=COMPLETION_STATUS_INCOMPLETE,

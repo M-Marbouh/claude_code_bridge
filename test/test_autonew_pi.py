@@ -3,6 +3,7 @@
 # pyright: reportMissingImports=false
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import importlib.machinery
 import importlib.util
@@ -51,9 +52,17 @@ class FakePiBackend:
         self.marker_pane = PANE
         self.markers = {MARKER: PANE, "Codex-marker": "%90", "Record-marker": "%15"}
         self.alive_panes = {PANE, "%90"}
+        self.pane_text: str | None = None
+        self.pane_pid_value = ""
 
     def is_alive(self, pane: str) -> bool:
         return pane in self.alive_panes
+
+    def pane_pid(self, _pane: str) -> str:
+        return self.pane_pid_value
+
+    def get_text(self, _pane: str) -> str | None:
+        return self.pane_text
 
     def find_pane_by_title_marker(self, marker: str, _cwd: str) -> str:
         if marker == MARKER:
@@ -344,17 +353,255 @@ def test_unverifiable_destination_refuses(monkeypatch, capsys, tmp_path: Path, c
     assert "[ERROR] pi: " in err
 
 
-def test_codex_path_is_unchanged_and_still_sends_blindly(monkeypatch, capsys, tmp_path: Path) -> None:
+def test_codex_without_rollout_binding_sends_new(monkeypatch, capsys, tmp_path: Path) -> None:
+    """Replaces test_codex_path_is_unchanged_and_still_sends_blindly knowingly.
+
+    Codex now checks its bound rollout for a running turn, but an unknown binding
+    (no rollout) is still the old blind-send path.
+    """
     project = _project(tmp_path)
     _write_launch(Path.home(), "launch-a", project, panes=(PANE,), inventory=False)
     backend = FakePiBackend([BUSY])
     _use_backend(monkeypatch, backend)
+    module = _autonew()
+    monkeypatch.chdir(project)
 
-    code, out, err = _run(monkeypatch, capsys, project, provider="codex")
+    code = module.main(["autonew", "codex"])
+    captured = capsys.readouterr()
 
     assert code == 0
     assert backend.sent == [("%90", "/new")]
+    assert "Sent /new to codex" in captured.out
+
+
+def _codex_rows(task_started: bool = True, turn_aborted: bool = True) -> list[dict]:
+    rows = []
+    if task_started:
+        rows.append({
+            "timestamp": "2026-12-20T19:38:44.862Z",
+            "ordinal": 1,
+            "type": "event_msg",
+            "payload": {
+                "type": "task_started",
+                "turn_attribution": {
+                    "turn_id": "01a294f6-b0fa-7be3-a55f-591d7e1419af",
+                    "turn_trigger": "user",
+                    "parent_turn_id": None,
+                    "initiating_agent_path": None,
+                    "root_turn_id": "01a294f6-b0fa-7be3-a55f-591d7e1419af",
+                },
+                "turn_id": "01a294f6-b0fa-7be3-a55f-591d7e1419af",
+                "root_turn_id": "01a294f6-b0fa-7be3-a55f-591d7e1419af",
+            },
+        })
+    if turn_aborted:
+        rows.append({
+            "timestamp": "2026-12-20T19:38:48.995Z",
+            "ordinal": 18,
+            "type": "event_msg",
+            "payload": {
+                "type": "turn_aborted",
+                "root_turn_id": "01a294f6-b0fa-7be3-a55f-591d7e1419af",
+                "turn_id": "01a294f6-b0fa-7be3-a55f-591d7e1419af",
+                "reason": "interrupted",
+                "started_at": 1797795524,
+                "completed_at": 1797795528,
+                "duration_ms": 4133,
+            },
+        })
+    return rows
+
+
+def _write_codex_rollout(tmp_path: Path, rows: list[dict]) -> Path:
+    path = tmp_path / "rollout.jsonl"
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    return path
+
+
+def _bind_codex_rollout(project: Path, launch_id: str, rollout: Path, *, via_session_file: bool = True) -> None:
+    registry = Path.home() / ".ccb" / "run" / f"ccb-session-{launch_id}.json"
+    record = json.loads(registry.read_text(encoding="utf-8"))
+    entry = record["providers"]["codex"]
+    if via_session_file:
+        session_file = project / ".ccb" / ".codex-session"
+        session_file.write_text(
+            json.dumps({"codex_session_path": str(rollout), "active": True}),
+            encoding="utf-8",
+        )
+        entry["session_file"] = str(session_file)
+    else:
+        entry["codex_session_path"] = str(rollout)
+    registry.write_text(json.dumps(record), encoding="utf-8")
+
+
+def _run_codex(monkeypatch, capsys, project: Path, backend: FakePiBackend, *, module=None):
+    _use_backend(monkeypatch, backend)
+    module = module or _autonew()
+    monkeypatch.setattr(module, "get_backend_for_session", lambda _data: backend)
+    monkeypatch.chdir(project)
+    code = module.main(["autonew", "codex"])
+    captured = capsys.readouterr()
+    return code, captured.out, captured.err
+
+
+def test_codex_busy_refuses_without_typing(monkeypatch, capsys, tmp_path: Path) -> None:
+    project = _project(tmp_path)
+    rollout = _write_codex_rollout(tmp_path, _codex_rows(turn_aborted=False))
+    _write_launch(Path.home(), "launch-a", project, panes=(PANE,), inventory=False)
+    _bind_codex_rollout(project, "launch-a", rollout, via_session_file=True)
+    backend = FakePiBackend([BUSY])
+    backend.pane_pid_value = "1318465"
+    module = _autonew()
+    monkeypatch.setattr(module, "process_start_epoch", lambda _pid: 0.0, raising=False)
+
+    code, out, err = _run_codex(monkeypatch, capsys, project, backend, module=module)
+
+    assert code == 1, err
+    assert backend.sent == []
+    assert out == ""
+    assert "Codex is working" in err
+
+
+def test_codex_turn_aborted_allows_reset(monkeypatch, capsys, tmp_path: Path) -> None:
+    project = _project(tmp_path)
+    rollout = _write_codex_rollout(tmp_path, _codex_rows(turn_aborted=True))
+    _write_launch(Path.home(), "launch-a", project, panes=(PANE,), inventory=False)
+    _bind_codex_rollout(project, "launch-a", rollout, via_session_file=True)
+    backend = FakePiBackend([READY])
+    backend.pane_pid_value = "1318465"
+    module = _autonew()
+    monkeypatch.setattr(module, "process_start_epoch", lambda _pid: 0.0, raising=False)
+
+    code, out, err = _run_codex(monkeypatch, capsys, project, backend, module=module)
+
+    assert code == 0, err
+    assert backend.sent == [("%90", "/new")]
     assert "Sent /new to codex" in out
+
+
+def test_codex_stale_task_started_older_than_pane_process_is_ignored(monkeypatch, capsys, tmp_path: Path) -> None:
+    project = _project(tmp_path)
+    rollout = _write_codex_rollout(tmp_path, _codex_rows(turn_aborted=False))
+    _write_launch(Path.home(), "launch-a", project, panes=(PANE,), inventory=False)
+    _bind_codex_rollout(project, "launch-a", rollout, via_session_file=False)
+    backend = FakePiBackend([READY])
+    backend.pane_pid_value = "1318465"
+    module = _autonew()
+    # The pane process started after the recorded task_started timestamp.
+    monkeypatch.setattr(module, "process_start_epoch", lambda _pid: 1900000000.0, raising=False)
+
+    code, out, err = _run_codex(monkeypatch, capsys, project, backend, module=module)
+
+    assert code == 0, err
+    assert backend.sent == [("%90", "/new")]
+
+
+def test_codex_empty_rollout_is_unknown_and_sends(monkeypatch, capsys, tmp_path: Path) -> None:
+    project = _project(tmp_path)
+    rollout = _write_codex_rollout(tmp_path, [])
+    _write_launch(Path.home(), "launch-a", project, panes=(PANE,), inventory=False)
+    _bind_codex_rollout(project, "launch-a", rollout, via_session_file=True)
+    backend = FakePiBackend([READY])
+    module = _autonew()
+
+    code, out, err = _run_codex(monkeypatch, capsys, project, backend, module=module)
+
+    assert code == 0, err
+    assert backend.sent == [("%90", "/new")]
+
+
+def test_codex_refusal_line_appearing_after_send_is_reported(monkeypatch, capsys, tmp_path: Path) -> None:
+    project = _project(tmp_path)
+    _write_launch(Path.home(), "launch-a", project, panes=(PANE,), inventory=False)
+    refusal = "\u25a0 '/new' is disabled while a task is in progress.\n"
+
+    class _RefusingBackend(FakePiBackend):
+        def get_text(self, _pane: str) -> str | None:
+            return refusal if self.sent else "ready\n"
+
+    backend = _RefusingBackend([READY])
+    module = _autonew()
+    module.CODEX_REFUSAL_WAIT_S = 0.2
+
+    code, out, err = _run_codex(monkeypatch, capsys, project, backend, module=module)
+
+    assert code == 1
+    assert backend.sent == [("%90", "/new")]
+    assert "Codex refused /new: a task is in progress" in err
+    assert "Sent /new" not in out
+
+
+def test_codex_pre_existing_refusal_line_not_counted_as_new(monkeypatch, capsys, tmp_path: Path) -> None:
+    project = _project(tmp_path)
+    _write_launch(Path.home(), "launch-a", project, panes=(PANE,), inventory=False)
+    refusal = "\u25a0 '/new' is disabled while a task is in progress.\n"
+
+    class _StaleLineBackend(FakePiBackend):
+        def get_text(self, _pane: str) -> str | None:
+            return refusal
+
+    backend = _StaleLineBackend([READY])
+    module = _autonew()
+    module.CODEX_REFUSAL_WAIT_S = 0.01
+
+    code, out, err = _run_codex(monkeypatch, capsys, project, backend, module=module)
+
+    assert code == 0
+    assert "Sent /new to codex" in out
+
+
+def test_codex_busy_check_and_send_hold_the_injection_lock(monkeypatch, capsys, tmp_path: Path) -> None:
+    import pane_lock
+
+    project = _project(tmp_path)
+    rollout = _write_codex_rollout(tmp_path, _codex_rows(turn_aborted=False))
+    _write_launch(Path.home(), "launch-a", project, panes=(PANE,), inventory=False)
+    _bind_codex_rollout(project, "launch-a", rollout, via_session_file=True)
+    backend = FakePiBackend([READY])
+    backend.pane_pid_value = "1318465"
+    module = _autonew()
+    monkeypatch.setattr(module, "process_start_epoch", lambda _pid: 0.0, raising=False)
+    entered: list[str] = []
+
+    @contextlib.contextmanager
+    def _spy_lock(_backend, pane_id, _timeout):
+        entered.append(pane_id)
+        yield
+
+    monkeypatch.setattr(pane_lock, "pane_injection_lock", _spy_lock)
+
+    code, out, err = _run_codex(monkeypatch, capsys, project, backend, module=module)
+
+    assert code == 1
+    assert entered == ["%90"]
+    assert backend.sent == []
+
+
+def test_codex_record_changed_inside_lock_refuses(monkeypatch, capsys, tmp_path: Path) -> None:
+    project = _project(tmp_path)
+    _write_launch(Path.home(), "launch-a", project, panes=(PANE,), inventory=False)
+    backend = FakePiBackend([READY])
+    _use_backend(monkeypatch, backend)
+    module = _autonew()
+    monkeypatch.chdir(project)
+    registry = Path.home() / ".ccb" / "run" / "ccb-session-launch-a.json"
+    original = json.loads(registry.read_text(encoding="utf-8"))
+    changed = json.loads(json.dumps(original))
+    changed["ccb_session_id"] = "launch-b"
+    calls = {"n": 0}
+
+    def _load(_project_id, _provider):
+        calls["n"] += 1
+        return original if calls["n"] == 1 else changed
+
+    monkeypatch.setattr(module, "load_registry_by_project_id", _load)
+
+    code = module.main(["autonew", "codex"])
+    captured = capsys.readouterr()
+
+    assert code == 1
+    assert backend.sent == []
+    assert "changed" in captured.err or "no longer available" in captured.err
 
 
 def test_no_live_pi_session_refuses(monkeypatch, capsys, tmp_path: Path) -> None:

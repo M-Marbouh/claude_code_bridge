@@ -779,7 +779,17 @@ def _reconcile_peer_delivery(receipt: dict) -> dict:
     work_dir = str(receipt.get("peer_target_work_dir") or "").strip()
     project_id = str(receipt.get("peer_target_project_id") or "").strip()
     log_path = str(receipt.get("peer_target_log_path") or "").strip()
+    log_offset: int | None = None
+    raw_offset = receipt.get("peer_target_log_offset")
+    if raw_offset not in (None, ""):
+        try:
+            log_offset = int(raw_offset)
+        except (TypeError, ValueError):
+            log_offset = None
     if not task_id or provider not in {"claude", "codex"} or not work_dir or not project_id:
+        return receipt
+    if log_path and log_offset is not None and log_offset < 0:
+        # Recorded at send time as "no baseline": no row in that file can prove this send.
         return receipt
     if not provider_request_anchor_seen(
         provider,
@@ -787,6 +797,7 @@ def _reconcile_peer_delivery(receipt: dict) -> dict:
         project_id,
         task_id,
         log_path=log_path or None,
+        start_offset=log_offset if log_path else None,
     ):
         return receipt
     updated = update_peer_delivery(
@@ -910,9 +921,11 @@ def _show_receipt(
         provider = str(receipt.get("provider") or "")
         destination = str(receipt.get("destination_live_id") or "none")
         role = _current_role_for_receipt(receipt)
+        notice = str(receipt.get("completion_notice") or "").strip()
+        notice_suffix = f" notice={notice}" if notice else ""
         print(
             f"[PEND] task id={task_id} provider={provider} destination live-id={destination} "
-            f"current role={role} status={pend_status}",
+            f"current role={role} status={pend_status}{notice_suffix}",
             file=sys.stderr,
         )
     if peer_reply:

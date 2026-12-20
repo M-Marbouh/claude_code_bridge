@@ -45,9 +45,10 @@ from laskd_protocol import (
 from laskd_session import ClaudeProjectSession, compute_session_key, load_project_session
 from pane_registry import session_data_from_live, upsert_registry, validate_route
 from project_id import compute_ccb_project_id
+from provider_log_reader import delivery_file_matches, delivery_text_matches
 from providers import LASKD_SPEC
 from session_file_watcher import HAS_WATCHDOG
-from task_receipts import PersistOutcome, persist_proven_result
+from task_receipts import PersistOutcome, persist_proven_result, record_request_seen
 from terminal import get_backend_for_session
 
 
@@ -815,6 +816,8 @@ class ClaudeAdapter(BaseProviderAdapter):
         fallback_scan = False
         anchor_ms: Optional[int] = None
         rebounded = False
+        initial_offset = int(state.get("offset") or 0) if isinstance(state, dict) else 0
+        initial_session = state.get("session_path") if isinstance(state, dict) else None
         tail_bytes = int(os.environ.get("CCB_LASKD_REBIND_TAIL_BYTES", str(2 * 1024 * 1024)))
         anchor_grace_deadline = min(local_deadline, time.time() + 1.5)
         pane_check_interval = float(os.environ.get("CCB_LASKD_PANE_CHECK_INTERVAL", "2.0"))
@@ -856,19 +859,52 @@ class ClaudeAdapter(BaseProviderAdapter):
                     log_reader = ClaudeLogReader(work_dir=Path(session.work_dir), use_sessions_index=False)
                     log_hint = log_reader.current_session_path()
                     state = _tail_state_for_log(log_hint, tail_bytes=tail_bytes)
+                    if log_hint is not None and initial_session is not None:
+                        try:
+                            same_file = Path(log_hint).resolve() == Path(initial_session).resolve()
+                        except Exception:
+                            same_file = str(log_hint) == str(initial_session)
+                        if same_file:
+                            state["offset"] = max(int(state.get("offset") or 0), initial_offset)
                     fallback_scan = True
                     rebounded = True
                 continue
 
             for role, text in events:
-                if role == "user" and f"{REQ_ID_PREFIX} {task.req_id}" in text:
+                if role == "user" and delivery_text_matches("claude", text, task.req_id):
+                    if not anchor_seen:
+                        record_request_seen(task.req_id)
                     anchor_seen = True
                     anchor_ms = _now_ms() - started_ms
                     break
             if anchor_seen:
                 break
 
-        if task.cancelled or (task.cancel_event and task.cancel_event.is_set()):
+        cancelled = bool(task.cancelled or (task.cancel_event and task.cancel_event.is_set()))
+        if not anchor_seen and not cancelled:
+            try:
+                current_path = state.get("session_path") if isinstance(state, dict) else None
+                if not isinstance(current_path, Path):
+                    current_path = log_reader.current_session_path()
+                same_as_before_send = False
+                if current_path and initial_session is not None:
+                    try:
+                        same_as_before_send = Path(current_path).resolve() == Path(initial_session).resolve()
+                    except Exception:
+                        same_as_before_send = str(current_path) == str(initial_session)
+                # The pre-send offset only bounds the file it was measured on; a rotated
+                # transcript started after the send, so all of it is new.
+                fallback_offset = initial_offset if same_as_before_send else None
+                if current_path and delivery_file_matches(
+                    "claude", current_path, task.req_id, start_offset=fallback_offset
+                ):
+                    anchor_seen = True
+                    anchor_ms = _now_ms() - started_ms
+                    record_request_seen(task.req_id)
+            except Exception:
+                pass
+
+        if cancelled:
             status = COMPLETION_STATUS_CANCELLED
             exit_code = 2
             reply = "Peer message delivery cancelled."
@@ -881,7 +917,7 @@ class ClaudeAdapter(BaseProviderAdapter):
         else:
             status = COMPLETION_STATUS_COMPLETED
             exit_code = 0
-            reply = "Peer message accepted."
+            reply = "Peer message typed but not confirmed; it may still arrive."
             confirmation = "sent"
 
         log_path_value = state.get("session_path") if isinstance(state, dict) else None
@@ -927,6 +963,7 @@ class ClaudeAdapter(BaseProviderAdapter):
             deadline = None if float(req.timeout_s) < 0.0 else (time.time() + float(req.timeout_s))
         chunks: list[str] = []
         anchor_seen = False
+        seen_evidence = False
         fallback_scan = False
         anchor_ms: Optional[int] = None
         done_seen = False
@@ -1011,6 +1048,9 @@ class ClaudeAdapter(BaseProviderAdapter):
             for role, text in events:
                 if role == "user":
                     if f"{REQ_ID_PREFIX} {task.req_id}" in text:
+                        if not seen_evidence and delivery_text_matches("claude", text, task.req_id):
+                            seen_evidence = True
+                            record_request_seen(task.req_id)
                         anchor_seen = True
                         progress.update({"phase": "delivered", "anchor_at": time.time(), "last_activity_at": time.time()})
                         if anchor_ms is None:

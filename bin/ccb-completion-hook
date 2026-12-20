@@ -26,6 +26,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -279,6 +280,136 @@ def _confirm_caller_launch(
     if (caller or "").strip().lower() and session.provider != (caller or "").strip().lower():
         return False, f"caller provider {caller!r} does not match launch {launch_id!r}"
     return True, ""
+
+
+CLAUDE_NOTICE_WAIT_S = 15.0
+
+
+def _session_file_launch_matches(data: dict, launch_id: str) -> bool:
+    populated = [
+        str(data.get(key) or "").strip()
+        for key in ("ccb_session_id", "session_id")
+        if str(data.get(key) or "").strip()
+    ]
+    return bool(populated) and all(value == launch_id for value in populated)
+
+
+def _session_file_active(data: dict) -> bool:
+    if "active" not in data:
+        return True
+    value = data.get("active")
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value.strip().lower() in {"true", "1", "yes"}
+    return False
+
+
+def _same_path_text(left: str, right: str) -> bool:
+    try:
+        return Path(left).expanduser().resolve() == Path(right).expanduser().resolve()
+    except Exception:
+        return left == right
+
+
+def _caller_claude_transcript_path(
+    *,
+    launch_id: str,
+    live_id: str,
+    pane_id: str,
+    terminal: str,
+) -> Path | None:
+    """Resolve the transcript bound to the confirmed caller pane + launch.
+
+    Identity must be unique, active and consistent: the binding file must name
+    the same launch and pane, and a contradiction is unresolved (no fallback).
+    """
+    try:
+        from pane_registry import confirm_caller_pane, load_registry_by_session_id
+
+        session = confirm_caller_pane(
+            launch_id=launch_id,
+            caller_live_id=live_id,
+            pane_id=pane_id,
+            terminal=terminal,
+        )
+        if session is None or session.provider != "claude":
+            return None
+        if str(session.launch_id or "").strip() != launch_id:
+            return None
+        record = load_registry_by_session_id(launch_id)
+        if not isinstance(record, dict):
+            return None
+        record_launch = str(
+            record.get("ccb_session_id") or record.get("session_id") or ""
+        ).strip()
+        if record_launch and record_launch != launch_id:
+            return None
+        entry = {}
+        providers = record.get("providers")
+        if isinstance(providers, dict):
+            raw_entry = providers.get("claude")
+            if isinstance(raw_entry, dict):
+                entry = raw_entry
+        wanted_pane = str(pane_id).strip()
+        entry_pane = str(entry.get("pane_id") or "").strip()
+        direct = ""
+        if entry_pane == wanted_pane:
+            direct = str(entry.get("claude_session_path") or "").strip()
+        session_file = str(session.session_file or "").strip()
+        if not session_file and entry_pane == wanted_pane:
+            session_file = str(entry.get("session_file") or "").strip()
+        if session_file:
+            data = load_session_file(Path(session_file))
+            if not isinstance(data, dict) or not data:
+                return None
+            if not _session_file_launch_matches(data, launch_id):
+                return None
+            file_pane = str(data.get("pane_id") or "").strip()
+            if not file_pane or file_pane != wanted_pane:
+                return None
+            dest_terminal = str(terminal or "").strip().lower()
+            file_terminal = str(data.get("terminal") or "").strip().lower()
+            if dest_terminal and file_terminal and file_terminal != dest_terminal:
+                return None
+            if not _session_file_active(data):
+                return None
+            raw = str(data.get("claude_session_path") or "").strip()
+            if direct and raw and not _same_path_text(direct, raw):
+                return None
+            if not raw:
+                raw = direct
+        else:
+            if entry_pane != wanted_pane or not direct:
+                return None
+            raw = direct
+        if not raw:
+            return None
+        return Path(raw).expanduser()
+    except Exception:
+        return None
+
+
+def _wait_for_claude_notice(
+    transcript: Path, req_id: str, status: str, start_offset: int
+) -> str:
+    from provider_log_reader import delivery_file_matches
+
+    marker = completion_status_marker(status)
+    deadline = time.monotonic() + CLAUDE_NOTICE_WAIT_S
+    while True:
+        if delivery_file_matches(
+            "claude",
+            transcript,
+            req_id,
+            completion_marker=marker,
+            start_offset=start_offset,
+        ):
+            return "seen"
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return "unconfirmed"
+        time.sleep(min(0.2, remaining))
 
 
 def send_via_terminal(pane_id: str, message: str, terminal: str, session_data: dict):
@@ -971,6 +1102,22 @@ def main() -> int:
     if not ok:
         return _suppress(reason)
 
+    notice_transcript: Path | None = None
+    notice_pre_size: int | None = None
+    if (caller or "").strip().lower() == "claude" and args.req_id:
+        try:
+            notice_transcript = _caller_claude_transcript_path(
+                launch_id=caller_launch_id,
+                live_id=route_caller_live_id if caller_launch_id == route_launch_id else "",
+                pane_id=pane_id,
+                terminal=terminal,
+            )
+            if notice_transcript is not None:
+                notice_pre_size = notice_transcript.stat().st_size
+        except Exception:
+            notice_transcript = None
+            notice_pre_size = None
+
     global _ACTIVE_GATE, _LAST_GATE_REASON
     _ACTIVE_GATE = gate
     _LAST_GATE_REASON = ""
@@ -983,6 +1130,21 @@ def main() -> int:
         return _suppress(_LAST_GATE_REASON or "delivery gate refused")
     _debug_log(f"direct terminal send pane={pane_id!r} terminal={terminal} ok={terminal_ok}")
     if terminal_ok:
+        if (
+            notice_transcript is not None
+            and notice_pre_size is not None
+            and (caller or "").strip().lower() == "claude"
+            and args.req_id
+        ):
+            try:
+                notice = _wait_for_claude_notice(
+                    notice_transcript, req_id, status, notice_pre_size
+                )
+                from task_receipts import update_completion_notice
+
+                update_completion_notice(req_id, notice)
+            except Exception:
+                pass
         return 0
 
     # Transport failure (not a refusal): no fallback to ask --notify -- it

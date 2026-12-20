@@ -743,6 +743,7 @@ def test_a_ready_pi_peer_delivery_pastes_once_with_the_pi_wrapper(
             _peer_task(project, pane, launch_id=binding["session_id"]), "pi", "pi:peer"
         )
         assert (result.exit_code, result.status) == (0, "completed")
+        assert result.reply == "Peer message typed but not confirmed; it may still arrive."
         assert result.extra == {"confirmation": "sent"}
         assert [pane_id for pane_id, _ in pane.sent] == ["%12"]
         assert pane.ready_at_paste == ["ready"]

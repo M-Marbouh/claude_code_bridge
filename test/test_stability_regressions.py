@@ -1079,7 +1079,7 @@ def test_claude_adapter_delivery_only_accepts_successful_send_without_log_anchor
     result = ClaudeAdapter().handle_task(task)
 
     assert result.exit_code == 0
-    assert result.reply == "Peer message accepted."
+    assert result.reply == "Peer message typed but not confirmed; it may still arrive."
     assert result.anchor_seen is False
     assert result.status == "completed"
     assert result.extra == {"confirmation": "sent"}

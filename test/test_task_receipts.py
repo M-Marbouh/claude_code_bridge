@@ -1,3 +1,4 @@
+# pyright: reportMissingImports=false
 from __future__ import annotations
 
 import importlib.machinery
@@ -3383,3 +3384,127 @@ def test_f2_overlay_recoverable_143_state_reads_completed(tmp_path: Path, monkey
     assert [item.receipt["task_id"] for item in items] == [good_id]
     assert items[0].state == pend.RECEIPT_COMPLETED
     assert calls == {good_id: 1, bad_id: 1}
+
+
+# ---------------------------------------------------------------------------
+# Brief B: B5 seen status line, B4 receipt update re-read, pend notice line
+# ---------------------------------------------------------------------------
+
+
+def test_record_request_seen_appends_once_and_never_creates_missing_file(
+    tmp_path: Path,
+) -> None:
+    from task_receipts import record_request_seen
+
+    req_id = "20261220-203737-900-1"
+    status = tmp_path / "task.status"
+    status.write_text("2026-12-20T20:37:37+0000 submitted task=x\n", encoding="utf-8")
+    receipt = {
+        "task_id": req_id,
+        "provider": "codex",
+        "status_file": str(status),
+    }
+    write_receipt(receipt_path("codex", req_id, root=tmp_path), receipt)
+
+    assert record_request_seen(req_id, root=tmp_path) is True
+    assert record_request_seen(req_id, root=tmp_path) is False
+
+    lines = status.read_text(encoding="utf-8").splitlines()
+    seen_lines = [line for line in lines if line.split() and line.split()[-1] == "seen"]
+    assert len(seen_lines) == 1
+    assert seen_lines[0].endswith(" seen")
+
+    missing = tmp_path / "missing.status"
+    receipt2 = {
+        "task_id": "20261220-203737-900-2",
+        "provider": "codex",
+        "status_file": str(missing),
+    }
+    write_receipt(receipt_path("codex", receipt2["task_id"], root=tmp_path), receipt2)
+    assert record_request_seen(receipt2["task_id"], root=tmp_path) is False
+    assert not missing.exists()
+
+    assert record_request_seen("no-such-task", root=tmp_path) is False
+
+
+def test_record_request_seen_never_raises_when_status_write_fails(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import task_receipts
+    from task_receipts import record_request_seen
+
+    req_id = "20261220-203737-900-6"
+    status = tmp_path / "task.status"
+    status.write_text("submitted\n", encoding="utf-8")
+    write_receipt(
+        receipt_path("codex", req_id, root=tmp_path),
+        {"task_id": req_id, "provider": "codex", "status_file": str(status)},
+    )
+    monkeypatch.setattr(
+        task_receipts.os,
+        "open",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(OSError("disk full")),
+    )
+
+    assert record_request_seen(req_id, root=tmp_path) is False
+
+
+def test_update_completion_notice_rereads_and_changes_only_notice_fields(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import task_receipts
+
+    req_id = "20261220-203737-900-3"
+    path = receipt_path("codex", req_id, root=tmp_path)
+    fresh = {
+        "task_id": req_id,
+        "provider": "codex",
+        "status_file": str(tmp_path / "task.status"),
+        "other_writer_field": "fresh",
+    }
+    write_receipt(path, fresh)
+    stale = {"task_id": req_id, "provider": "codex", "other_writer_field": "stale"}
+    monkeypatch.setattr(
+        task_receipts, "find_receipt", lambda _task_id, root=None: (path, stale)
+    )
+
+    updated = task_receipts.update_completion_notice(
+        req_id, "seen", timestamp="2026-12-20T20:40:00+00:00", root=tmp_path
+    )
+
+    assert updated is not None
+    assert updated["other_writer_field"] == "fresh"
+    assert updated["completion_notice"] == "seen"
+    assert updated["completion_notice_at"] == "2026-12-20T20:40:00+00:00"
+    persisted = json.loads(path.read_text(encoding="utf-8"))
+    assert persisted["other_writer_field"] == "fresh"
+    assert persisted["completion_notice"] == "seen"
+
+
+def test_pend_provenance_appends_notice_when_present(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    pend = _load_pend_module()
+    status = tmp_path / "task.status"
+    log = tmp_path / "task.log"
+    status.write_text("finished exit_code=0\n", encoding="utf-8")
+    log.write_text("reply\n", encoding="utf-8")
+    receipt = {
+        "task_id": "20261220-203737-900-4",
+        "provider": "codex",
+        "status_file": str(status),
+        "log_file": str(log),
+        "completion_notice": "seen",
+    }
+    monkeypatch.setattr(pend, "_recover_provider_reply", lambda _r: None)
+    rc = pend._show_receipt(receipt, provenance=True)
+    captured = capsys.readouterr()
+    assert rc == pend.EXIT_OK
+    assert "notice=seen" in captured.err
+
+    receipt_no_notice = dict(receipt, task_id="20261220-203737-900-5")
+    receipt_no_notice.pop("completion_notice")
+    rc = pend._show_receipt(receipt_no_notice, provenance=True)
+    captured = capsys.readouterr()
+    assert rc == pend.EXIT_OK
+    assert "notice=" not in captured.err

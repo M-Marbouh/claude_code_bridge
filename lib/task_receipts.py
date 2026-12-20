@@ -504,6 +504,7 @@ def update_peer_delivery(
     target_work_dir: str = "",
     target_project_id: str = "",
     target_log_path: str = "",
+    target_log_offset: int | None = None,
     root: Path | None = None,
 ) -> dict[str, Any] | None:
     """Persist the latest delivery evidence for a peer task receipt."""
@@ -526,5 +527,69 @@ def update_peer_delivery(
         updated["peer_target_project_id"] = str(target_project_id)
     if target_log_path:
         updated["peer_target_log_path"] = str(target_log_path)
+    if target_log_offset is not None:
+        updated["peer_target_log_offset"] = int(target_log_offset)
+    write_receipt(path, updated)
+    return updated
+
+
+def record_request_seen(
+    req_id: str,
+    *,
+    root: Path | None = None,
+) -> bool:
+    """Best-effort: append one `seen` line to the request's existing status file.
+
+    Never raises and never creates a missing status file. Existing `seen` lines
+    make this a no-op so a request records the anchor at most once.
+    """
+    try:
+        found = find_receipt(req_id, root=root)
+        if found is None:
+            return False
+        status_raw = str(found[1].get("status_file") or "").strip()
+        if not status_raw:
+            return False
+        status_path = Path(status_raw)
+        if not status_path.is_file():
+            return False
+        try:
+            existing = status_path.read_text(encoding="utf-8-sig", errors="replace").splitlines()
+        except Exception:
+            existing = []
+        for line in existing:
+            fields = line.strip().split()
+            if fields and fields[-1] == "seen":
+                return False
+        ts = datetime.now().strftime("%Y-%m-%dT%H:%M:%S%z")
+        payload = f"{ts} seen\n".encode("utf-8")
+        fd = os.open(str(status_path), os.O_WRONLY | os.O_APPEND)
+        try:
+            os.write(fd, payload)
+        finally:
+            os.close(fd)
+        return True
+    except Exception:
+        return False
+
+
+def update_completion_notice(
+    task_id: str,
+    notice: str,
+    *,
+    timestamp: str = "",
+    root: Path | None = None,
+) -> dict[str, Any] | None:
+    """Re-read the receipt right before writing and change only the notice fields."""
+    found = find_receipt(task_id, root=root)
+    if found is None:
+        return None
+    path, _old = found
+    latest = load_receipt(path)
+    if not isinstance(latest, dict):
+        return None
+    updated = dict(latest)
+    updated["completion_notice"] = str(notice or "").strip()
+    updated["completion_notice_at"] = str(timestamp or "").strip() or datetime.now(timezone.utc).isoformat()
     write_receipt(path, updated)
     return updated

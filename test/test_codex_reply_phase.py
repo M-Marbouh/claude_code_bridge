@@ -2119,3 +2119,40 @@ def test_codex_cancel_with_empty_reply_keeps_default_text_and_appends_sentence(m
         "Task cancelled or timed out before completion. "
         "CCB stopped waiting; Codex was still working when last checked."
     )
+
+
+def test_b5_codex_duplicate_anchor_rows_append_one_seen_line(monkeypatch, tmp_path: Path):
+    import task_receipts
+
+    req_id = make_req_id()
+    root = tmp_path / "receipts"
+    root.mkdir()
+    status = tmp_path / "codex-b5.status"
+    status.write_text("submitted\n", encoding="utf-8")
+    task_receipts.write_receipt(
+        task_receipts.receipt_path("codex", req_id, root=root),
+        {
+            "task_id": req_id,
+            "provider": "codex",
+            "status_file": str(status),
+            "log_file": str(tmp_path / "codex-b5.log"),
+        },
+    )
+    monkeypatch.setattr(task_receipts, "task_dir", lambda: root)
+    result = _drive_handle_task(
+        monkeypatch,
+        tmp_path,
+        req_id,
+        [
+            ("user", f"{REQ_ID_PREFIX} {req_id}", ""),
+            ("assistant", f"done\nCCB_DONE: {req_id}", "final_answer"),
+        ],
+        timeout_s=1.0,
+    )
+    assert result.done_seen is True
+    seen = [
+        line
+        for line in status.read_text(encoding="utf-8").splitlines()
+        if line.split() and line.split()[-1] == "seen"
+    ]
+    assert len(seen) == 1

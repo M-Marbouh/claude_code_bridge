@@ -2328,3 +2328,34 @@ def test_f3_landing_check_unavailable_makes_no_anchor_verdict_this_poll(monkeypa
     assert result.status == "failed"
     assert result.reply == "Pi did not accept the request (Pi is showing a dialog)."
     assert sleeps["n"] >= 1
+
+
+# ---------------------------------------------------------------------------
+# Brief B B5: first proved Pi anchor appends one seen status line
+# ---------------------------------------------------------------------------
+
+
+def test_b5_pi_anchor_appends_one_seen_status_line(monkeypatch, tmp_path: Path):
+    adapter, _backend, task = _gap4_busy_setup(monkeypatch, tmp_path, fault="control")
+    import task_receipts
+
+    root = tmp_path / "receipts"
+    root.mkdir()
+    status = tmp_path / "pi-b5.status"
+    status.write_text("2026-12-20T20:37:37+0000 submitted task=x\n", encoding="utf-8")
+    task_receipts.write_receipt(
+        task_receipts.receipt_path("pi", task.req_id, root=root),
+        {
+            "task_id": task.req_id,
+            "provider": "pi",
+            "status_file": str(status),
+            "log_file": str(tmp_path / "pi-b5.log"),
+        },
+    )
+    monkeypatch.setattr(task_receipts, "task_dir", lambda: root)
+
+    result = adapter.handle_task(task)
+
+    assert result.status == "completed", result.reply
+    seen = [line for line in status.read_text(encoding="utf-8").splitlines() if line.split() and line.split()[-1] == "seen"]
+    assert len(seen) == 1

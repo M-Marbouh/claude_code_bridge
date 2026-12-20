@@ -239,3 +239,140 @@ def test_claude_request_anchor_reconciliation_reads_explicit_log(
         req_id,
         log_path=claude_log,
     )
+
+
+# ---------------------------------------------------------------------------
+# B1: one delivery-only matcher, wrapped text and Claude queued rows
+# ---------------------------------------------------------------------------
+
+
+REQ_B1 = "20261130-095857-728-348221"
+
+
+def _claude_notice_text(req_id: str = REQ_B1, marker: str = "[CCB_TASK_COMPLETED]") -> str:
+    return f"CCB_REQ_ID: {req_id}\n\n{marker}\nProvider: Codex\nStatus: Completed\n"
+
+
+def _wrapped(text: str, tag_id: str = "2bd4") -> str:
+    return f'<pasted_content id="{tag_id}">\n{text}'
+
+
+def test_delivery_row_matches_claude_sources_and_wrappers() -> None:
+    direct = {"type": "user", "message": {"role": "user", "content": _claude_notice_text()}}
+    text_block = {
+        "type": "user",
+        "message": {"role": "user", "content": [{"type": "text", "text": _claude_notice_text()}]},
+    }
+    wrapped_user = {
+        "type": "user",
+        "message": {"role": "user", "content": "\n\n" + _wrapped(_claude_notice_text())},
+    }
+    attachment = {
+        "type": "attachment",
+        "isSidechain": False,
+        "attachment": {
+            "type": "queued_command",
+            "prompt": _wrapped(_claude_notice_text()),
+            "commandMode": "prompt",
+        },
+    }
+    queued = {
+        "type": "queue-operation",
+        "operation": "enqueue",
+        "content": _wrapped(_claude_notice_text()),
+    }
+    for entry in (direct, text_block, wrapped_user, attachment, queued):
+        assert resolver.delivery_row_matches("claude", entry, REQ_B1), entry
+        assert resolver.delivery_row_matches(
+            "claude", entry, REQ_B1, completion_marker="[CCB_TASK_COMPLETED]"
+        ), entry
+        assert not resolver.delivery_row_matches(
+            "claude", entry, REQ_B1, completion_marker="[CCB_TASK_FAILED]"
+        )
+
+
+def test_delivery_row_matches_codex_keeps_todays_unwrapped_rule() -> None:
+    direct = {"type": "event_msg", "payload": {"type": "user_message", "message": f"CCB_REQ_ID: {REQ_B1}\n\nbody"}}
+    wrapped = {"type": "event_msg", "payload": {"type": "user_message", "message": _wrapped(f"CCB_REQ_ID: {REQ_B1}\n\nbody")}}
+    assert resolver.delivery_row_matches("codex", direct, REQ_B1)
+    assert not resolver.delivery_row_matches("codex", wrapped, REQ_B1)
+
+
+def test_delivery_row_matches_negative_rows() -> None:
+    good = _claude_notice_text()
+    bad_rows = [
+        # malformed opening tag
+        {"type": "user", "message": {"role": "user", "content": "<pasted_content id=2bd4>\n" + good}},
+        # two wrappers
+        {"type": "user", "message": {"role": "user", "content": '<pasted_content id="a">\n<pasted_content id="b">\n' + good}},
+        # ID quoted deeper inside the wrapper
+        {"type": "user", "message": {"role": "user", "content": _wrapped("> quoted first\n" + good)}},
+        # wrong ID
+        {"type": "user", "message": {"role": "user", "content": _claude_notice_text("20261130-095857-728-999999")}},
+        # ID that is a prefix of the real ID
+        {"type": "user", "message": {"role": "user", "content": _claude_notice_text("20261130-095857")}},
+        # tool_result never matches
+        {
+            "type": "user",
+            "message": {
+                "role": "user",
+                "content": [{"type": "tool_result", "tool_use_id": "t", "content": good}],
+            },
+        },
+        # sidechain row
+        {"type": "user", "isSidechain": True, "message": {"role": "user", "content": good}},
+        # compact summary row
+        {"type": "user", "isCompactSummary": True, "message": {"role": "user", "content": good}},
+        # text block plus tool_result still must not accept the tool_result text
+        {"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "content": good}]}},
+        # attachment prompt must be queued_command type
+        {"type": "attachment", "attachment": {"type": "other", "prompt": good}},
+        # queue-operation must be enqueue
+        {"type": "queue-operation", "operation": "dequeue", "content": good},
+    ]
+    for entry in bad_rows:
+        assert not resolver.delivery_row_matches("claude", entry, REQ_B1), entry
+
+
+def test_delivery_row_requires_completion_marker_on_next_line() -> None:
+    no_marker = {"type": "user", "message": {"role": "user", "content": f"CCB_REQ_ID: {REQ_B1}\n\nbody"}}
+    wrong_marker = {
+        "type": "user",
+        "message": {"role": "user", "content": f"CCB_REQ_ID: {REQ_B1}\n\n[CCB_TASK_FAILED]\nbody"},
+    }
+    marker_later = {
+        "type": "user",
+        "message": {
+            "role": "user",
+            "content": f"CCB_REQ_ID: {REQ_B1}\n\nProvider: Codex\n[CCB_TASK_COMPLETED]\n",
+        },
+    }
+    assert not resolver.delivery_row_matches(
+        "claude", no_marker, REQ_B1, completion_marker="[CCB_TASK_COMPLETED]"
+    )
+    assert not resolver.delivery_row_matches(
+        "claude", wrong_marker, REQ_B1, completion_marker="[CCB_TASK_COMPLETED]"
+    )
+    assert not resolver.delivery_row_matches(
+        "claude", marker_later, REQ_B1, completion_marker="[CCB_TASK_COMPLETED]"
+    )
+
+
+def test_delivery_file_matches_ignores_rows_before_start_offset(tmp_path: Path) -> None:
+    log = tmp_path / "claude.jsonl"
+    old = {"type": "user", "message": {"role": "user", "content": _wrapped(_claude_notice_text())}}
+    log.write_text(json.dumps(old) + "\n", encoding="utf-8")
+    pre_size = log.stat().st_size
+    assert resolver.delivery_file_matches("claude", log, REQ_B1)
+    assert not resolver.delivery_file_matches(
+        "claude", log, REQ_B1, completion_marker="[CCB_TASK_COMPLETED]", start_offset=pre_size
+    )
+    with log.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps({
+            "type": "queue-operation",
+            "operation": "enqueue",
+            "content": _wrapped(_claude_notice_text()),
+        }) + "\n")
+    assert resolver.delivery_file_matches(
+        "claude", log, REQ_B1, completion_marker="[CCB_TASK_COMPLETED]", start_offset=pre_size
+    )

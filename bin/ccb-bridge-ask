@@ -1095,13 +1095,18 @@ def _persist_peer_delivery(
     target_data = target if isinstance(target, dict) else {}
     _write_background_status(f"delivery confirmation={confirmation}")
     try:
-        update_peer_delivery(
-            task_id,
-            confirmation=confirmation,
-            target_work_dir=str(target_data.get("work_dir") or ""),
-            target_project_id=str(target_data.get("ccb_project_id") or ""),
-            target_log_path=str(details.get("log_path") or ""),
-        )
+        update_kwargs = {
+            "confirmation": confirmation,
+            "target_work_dir": str(target_data.get("work_dir") or ""),
+            "target_project_id": str(target_data.get("ccb_project_id") or ""),
+            "target_log_path": str(details.get("log_path") or ""),
+        }
+        if details.get("log_offset") is not None:
+            try:
+                update_kwargs["target_log_offset"] = int(details.get("log_offset"))
+            except (TypeError, ValueError):
+                pass
+        update_peer_delivery(task_id, **update_kwargs)
     except Exception as exc:
         _write_background_status(f"delivery receipt_update_failed error={exc}")
 

@@ -37,6 +37,7 @@ process can't see the answer itself.
 """
 from __future__ import annotations
 
+import json
 import math
 import os
 import time
@@ -662,9 +663,274 @@ def _send_pi_peer_message(task, session_key: str):
                 return failed("Peer Pi delivery timed out before Pi was ready; nothing was sent.")
             # 6. Paste.
             backend.send_text(destination.pane_id, prompt)
-        return ProviderResult(exit_code=0, reply="Peer message accepted.", req_id=task.req_id,
+        return ProviderResult(exit_code=0,
+                              reply="Peer message typed but not confirmed; it may still arrive.",
+                              req_id=task.req_id,
                               session_key=session_key, done_seen=False, status="completed",
                               extra={"confirmation": "sent"})
+
+
+PEER_OBSERVE_TIMEOUT_S = 2.0
+
+
+def _json_object(path: Path) -> dict:
+    try:
+        data = json.loads(Path(path).expanduser().read_text(encoding="utf-8-sig"))
+    except Exception:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _active_flag(value) -> bool:
+    if value is None:
+        return True
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value.strip().lower() in {"true", "1", "yes"}
+    return False
+
+
+def _record_launch_id(record: dict) -> str:
+    return str(record.get("ccb_session_id") or record.get("session_id") or "").strip()
+
+
+def _session_file_launch_matches(data: dict, launch_id: str) -> bool:
+    populated = [
+        str(data.get(key) or "").strip()
+        for key in ("ccb_session_id", "session_id")
+        if str(data.get(key) or "").strip()
+    ]
+    return bool(populated) and all(value == launch_id for value in populated)
+
+
+def _inventory_match(record: dict, provider: str, destination) -> tuple[str, object]:
+    """Return ('absent'|'unusable'|'match'|'none', matched_session)."""
+    if not isinstance(record, dict):
+        return "unusable", None
+    if "live_sessions" not in record:
+        return "absent", None
+    try:
+        from live_sessions import read_inventory
+
+        inventory = read_inventory(record)
+    except Exception:
+        return "unusable", None
+    if not inventory.valid or not inventory.sessions:
+        return "unusable", None
+    pane_id = str(getattr(destination, "pane_id", "") or "").strip()
+    terminal = str(getattr(destination, "terminal", "") or "").strip().lower()
+    matches = [
+        session
+        for session in inventory.sessions
+        if session.provider == provider
+        and session.matches_pane(pane_id, terminal)
+        and session.active
+    ]
+    if len(matches) == 1:
+        return "match", matches[0]
+    return "none", None
+
+
+def _record_matches_destination(record: dict, provider: str, destination) -> bool:
+    try:
+        from pane_registry import launch_record_ended
+
+        if not isinstance(record, dict) or launch_record_ended(record):
+            return False
+        if not _record_launch_id(record):
+            return False
+        if record.get("active") is False:
+            return False
+        pane_id = str(destination.pane_id or "").strip()
+        terminal = str(destination.terminal or "").strip().lower()
+        if not pane_id:
+            return False
+        status, _session = _inventory_match(record, provider, destination)
+        if status == "unusable":
+            return False
+        if status == "match":
+            providers = record.get("providers")
+            if isinstance(providers, dict):
+                entry = providers.get(provider)
+                if isinstance(entry, dict):
+                    epane = str(entry.get("pane_id") or "").strip()
+                    if epane and epane != pane_id:
+                        return False
+            return True
+        if status != "absent":
+            return False
+        providers = record.get("providers")
+        if not isinstance(providers, dict):
+            return False
+        entry = providers.get(provider)
+        if not isinstance(entry, dict):
+            return False
+        epane = str(entry.get("pane_id") or "").strip()
+        eterm = str(entry.get("terminal") or record.get("terminal") or "").strip().lower()
+        if epane != pane_id:
+            return False
+        if terminal and eterm and eterm != terminal:
+            return False
+        return _active_flag(entry.get("active"))
+    except Exception:
+        return False
+
+
+def _destination_registry_record(destination, provider: str) -> dict | None:
+    try:
+        from pane_registry import (
+            _coerce_updated_at,
+            _is_stale,
+            _iter_registry_files,
+            _load_registry_file,
+            load_registry_by_session_id,
+        )
+
+        launch_id = str(getattr(destination, "launch_id", "") or "").strip()
+        if launch_id:
+            record = load_registry_by_session_id(launch_id)
+            if not isinstance(record, dict):
+                return None
+            if _record_launch_id(record) != launch_id:
+                return None
+            if not _record_matches_destination(record, provider, destination):
+                return None
+            return record
+        project_id = str(getattr(destination, "ccb_project_id", "") or "").strip()
+        if not project_id:
+            return None
+        matches: list[dict] = []
+        for path in _iter_registry_files():
+            data = _load_registry_file(path)
+            if not isinstance(data, dict):
+                continue
+            effective = str(data.get("ccb_project_id") or "").strip()
+            if not effective:
+                work_dir = str(data.get("work_dir") or "").strip()
+                if work_dir:
+                    try:
+                        from project_id import compute_ccb_project_id
+
+                        effective = compute_ccb_project_id(Path(work_dir))
+                    except Exception:
+                        effective = ""
+            if effective != project_id:
+                continue
+            updated_at = _coerce_updated_at(data.get("updated_at"), path)
+            if _is_stale(updated_at):
+                continue
+            if not _record_matches_destination(data, provider, destination):
+                continue
+            matches.append(data)
+        if len(matches) != 1:
+            return None
+        return matches[0]
+    except Exception:
+        return None
+
+
+def _same_path_text(left: str, right: str) -> bool:
+    try:
+        return Path(left).expanduser().resolve() == Path(right).expanduser().resolve()
+    except Exception:
+        return left == right
+
+
+def _bound_destination_transcript(provider: str, destination) -> Path | None:
+    try:
+        record = _destination_registry_record(destination, provider)
+        if not record:
+            return None
+        status, matched_session = _inventory_match(record, provider, destination)
+        if status in {"unusable", "none"}:
+            return None
+        pane_id = str(destination.pane_id or "").strip()
+        terminal = str(destination.terminal or "").strip().lower()
+        record_launch = _record_launch_id(record)
+        dest_launch = str(getattr(destination, "launch_id", "") or "").strip()
+        if not record_launch or (dest_launch and dest_launch != record_launch):
+            return None
+        direct = ""
+        session_file = ""
+        if status == "match" and matched_session is not None:
+            session_file = str(getattr(matched_session, "session_file", "") or "").strip()
+            if not session_file:
+                return None
+        else:
+            providers = record.get("providers")
+            entry = providers.get(provider) if isinstance(providers, dict) else None
+            if not isinstance(entry, dict):
+                return None
+            epane = str(entry.get("pane_id") or "").strip()
+            if epane and epane != pane_id:
+                return None
+            direct = str(entry.get(f"{provider}_session_path") or "").strip()
+            if not direct:
+                direct = str(record.get(f"{provider}_session_path") or "").strip()
+            session_file = str(entry.get("session_file") or "").strip()
+        if session_file:
+            data = _json_object(Path(session_file))
+            if not data:
+                return None
+            if not _session_file_launch_matches(data, record_launch):
+                return None
+            file_pane = str(data.get("pane_id") or "").strip()
+            if not file_pane or file_pane != pane_id:
+                return None
+            file_terminal = str(data.get("terminal") or "").strip().lower()
+            if terminal and file_terminal and file_terminal != terminal:
+                return None
+            if "active" in data and not _active_flag(data.get("active")):
+                return None
+            file_raw = str(data.get(f"{provider}_session_path") or "").strip()
+            if direct and file_raw and not _same_path_text(direct, file_raw):
+                return None
+            raw = file_raw or direct
+        else:
+            raw = direct
+        if not raw:
+            return None
+        path = Path(raw).expanduser()
+        return path if path.is_file() else None
+    except Exception:
+        return None
+
+
+def _observation_start(provider: str, destination) -> tuple[Path | None, int]:
+    """Resolve the bound destination transcript before the lock; never raises.
+
+    The byte baseline is taken inside the lock immediately before sending, so a
+    row written while waiting for the lock is already part of the baseline.
+    """
+    try:
+        if provider not in {"claude", "codex"}:
+            return None, 0
+        path = _bound_destination_transcript(provider, destination)
+        if path is None:
+            return None, 0
+        return path, 0
+    except Exception:
+        return None, 0
+
+
+def _observe_peer_delivery(task, provider: str, path: Path | None, start_offset: int) -> bool:
+    """Best-effort post-send arrival observation; never raises."""
+    try:
+        if provider not in {"claude", "codex"} or path is None:
+            return False
+        from provider_log_reader import delivery_file_matches
+
+        deadline = time.monotonic() + PEER_OBSERVE_TIMEOUT_S
+        while True:
+            if delivery_file_matches(provider, path, task.req_id, start_offset=start_offset):
+                return True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            time.sleep(min(0.1, remaining))
+    except Exception:
+        return False
 
 
 def send_peer_message(task, provider: str, session_key: str, *, before_dispatch=None):
@@ -728,6 +994,11 @@ def send_peer_message(task, provider: str, session_key: str, *, before_dispatch=
                               status=COMPLETION_STATUS_FAILED)
     from contextlib import ExitStack
 
+    is_remote = bool(str(getattr(task, "remote_record_id", "") or "").strip())
+    resolved_path: Path | None = None
+    if not is_remote:
+        resolved_path, _ = _observation_start(provider, destination)
+    observe_from: int | None = None
     with ExitStack() as stack:
         # ONLY the acquisition is a proven zero-send refusal. Anything a
         # PaneLockError raised later (inside the body) means the lock WAS held
@@ -772,7 +1043,34 @@ def send_peer_message(task, provider: str, session_key: str, *, before_dispatch=
                         done_seen=False,
                         status=COMPLETION_STATUS_FAILED,
                     )
+            if resolved_path is not None:
+                try:
+                    observe_from = resolved_path.stat().st_size
+                except OSError:
+                    observe_from = None
             backend.send_text(destination.pane_id, prompt)
-    return ProviderResult(exit_code=0, reply="Peer message accepted.", req_id=task.req_id,
-                          session_key=session_key, done_seen=False, status="completed",
-                          extra={"confirmation": "sent"})
+    observed = False
+    if not is_remote and resolved_path is not None and observe_from is not None:
+        try:
+            observed = _observe_peer_delivery(task, provider, resolved_path, observe_from)
+        except Exception:
+            observed = False
+    log_path = None if is_remote else (
+        str(resolved_path) if resolved_path is not None else None
+    )
+    extra: dict[str, object] = {"confirmation": "observed" if observed else "sent"}
+    if observe_from is not None:
+        extra["log_offset"] = int(observe_from)
+    elif log_path is not None:
+        # A transcript was resolved but no pre-send baseline could be taken: -1 tells late
+        # reconciliation not to trust any row in it (an older receipt simply lacks the field).
+        extra["log_offset"] = -1
+    if observed:
+        return ProviderResult(exit_code=0, reply="Peer message delivered.", req_id=task.req_id,
+                              session_key=session_key, done_seen=False, log_path=log_path,
+                              status="completed", extra=extra)
+    return ProviderResult(exit_code=0,
+                          reply="Peer message typed but not confirmed; it may still arrive.",
+                          req_id=task.req_id,
+                          session_key=session_key, done_seen=False, log_path=log_path,
+                          status="completed", extra=extra)

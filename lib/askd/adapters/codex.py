@@ -50,8 +50,9 @@ from completion_hook import (
 )
 from pane_registry import load_registry_by_session_id, read_inventory_for_record, session_data_from_live, validate_route
 from project_id import compute_ccb_project_id, normalize_work_dir
+from provider_log_reader import delivery_text_matches
 from providers import CASKD_SPEC
-from task_receipts import PersistOutcome, persist_proven_result
+from task_receipts import PersistOutcome, persist_proven_result, record_request_seen
 from terminal import get_backend_for_session, is_windows
 
 
@@ -373,7 +374,9 @@ class CodexAdapter(BaseProviderAdapter):
                 continue
 
             role, text, _phase = event
-            if role == "user" and f"{REQ_ID_PREFIX} {task.req_id}" in text:
+            if role == "user" and delivery_text_matches("codex", text, task.req_id):
+                if not anchor_seen:
+                    record_request_seen(task.req_id)
                 anchor_seen = True
                 anchor_ms = _now_ms() - started_ms
                 break
@@ -392,7 +395,7 @@ class CodexAdapter(BaseProviderAdapter):
         else:
             status = COMPLETION_STATUS_COMPLETED
             exit_code = 0
-            reply = "Peer message accepted."
+            reply = "Peer message typed but not confirmed; it may still arrive."
             confirmation = "sent"
 
         log_path_value = state.get("log_path") if isinstance(state, dict) else None
@@ -641,6 +644,7 @@ class CodexAdapter(BaseProviderAdapter):
         anchored_turn_id: Optional[str] = None
         aborted_turn_id: Optional[str] = None
         anchored_turn_terminal = False
+        seen_evidence = False
 
         # Idle timeout detection for degraded completion
         idle_timeout = float(os.environ.get("CCB_CASKD_IDLE_TIMEOUT", "8.0"))
@@ -664,6 +668,7 @@ class CodexAdapter(BaseProviderAdapter):
             nonlocal anchor_seen, anchor_ms, anchor_bound_log, last_transcript_growth_at
             nonlocal last_transcript_size, codex_log_path_at_anchor, codex_session_id_at_anchor
             nonlocal pending_turn_id, anchored_turn_id, aborted_turn_id, anchored_turn_terminal, terminal_note
+            nonlocal seen_evidence
             nonlocal terminal_reply, latest_final, done_seen, done_ms
             nonlocal _last_reply_snapshot, _last_reply_changed_at
 
@@ -704,6 +709,9 @@ class CodexAdapter(BaseProviderAdapter):
                 anchor_log = event_state.get("log_path") if isinstance(event_state, dict) else None
                 if anchor_log and _codex_log_is_descendant(Path(anchor_log)):
                     return None
+                if not seen_evidence and delivery_text_matches("codex", text, task.req_id):
+                    seen_evidence = True
+                    record_request_seen(task.req_id)
                 anchor_seen = True
                 anchored_turn_id = pending_turn_id
                 if progress_mode:

@@ -40,6 +40,7 @@ from pi_comm import (
 )
 from project_id import compute_ccb_project_id
 from providers import PI_SPEC
+from task_receipts import record_request_seen
 from terminal import get_backend_for_session, is_windows
 
 PARK_TIMEOUT_S = 60.0
@@ -659,7 +660,10 @@ class PiAdapter(BaseProviderAdapter):
                 pi_session_id = found.session_id
                 transcript_path = str(found.path)
             if exchange:
+                was_anchor_seen = anchor_seen
                 anchor_seen = exchange.state not in {"missing"}
+                if anchor_seen and not was_anchor_seen:
+                    record_request_seen(task.req_id)
                 if anchor_seen and anchor_ms is None:
                     anchor_ms = int((now - started) * 1000)
                 if anchor_seen:
